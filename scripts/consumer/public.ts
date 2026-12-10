@@ -1,4 +1,4 @@
-import { computed, createApp, readonly, ref, toValue, watch, type ComponentModule, type Signal } from "decagrammaton";
+import { computed, createApp, readonly, ref, signal, toValue, watch, type ComponentModule, type Signal } from "decagrammaton";
 import { compile } from "decagrammaton/compiler";
 import { malkuth } from "decagrammaton/vite";
 import { type Block } from "decagrammaton/runtime";
@@ -17,6 +17,14 @@ export function checkRefs() {
   watch(count, (n: number) => { n.toFixed(); });
   const value: number = toValue(count);
   const optional: Signal<number | undefined> = ref<number>();
+  const shallow = signal(0);
+  const sameSignal: typeof shallow = ref(shallow);
+  sameSignal.value = 1;
+  const sameRef: typeof count = ref(count);
+  sameRef.value = 2;
+  const plain = { value: 1, peek() { return "plain"; } };
+  const object: typeof plain = ref(plain).value;
+  object.peek().toUpperCase();
   const doubled = computed(() => count.value * 2);
   // @ts-expect-error Getter-only computed values are readonly.
   doubled.value = 2;

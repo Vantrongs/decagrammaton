@@ -1,3 +1,4 @@
+import { camelizeProp } from "../../prop-name.ts";
 import { DecaCompileError } from "../errors.ts";
 import { creators, events, setter, literal } from "../tables.ts";
 import { rewriteExpression, rewriteHandler, rewriteModelTarget, type PropAlias, forValueLocals } from "./expression.ts";
@@ -280,8 +281,4 @@ function genProps(props: IRComponent["props"], ctx: Ctx): string {
     return `${JSON.stringify(camelizeProp(p.name))}: () => ${getter}`;
   });
   return `{ ${parts.join(", ")} }`;
-}
-
-function camelizeProp(name: string): string {
-  return name.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
 }

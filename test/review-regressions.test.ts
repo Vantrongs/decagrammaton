@@ -12,6 +12,7 @@ import { transpileScript } from "../src/compiler/script.ts";
 import { DecaCompileError } from "../src/compiler/errors.ts";
 import { malkuth } from "../src/vite.ts";
 import {
+  computed,
   signal,
   watch,
   reactive,
@@ -322,6 +323,20 @@ test("declared props include defaults even for names on Object.prototype", () =>
     })
     .mount(gui);
   expect(app.textContent).toBe("safe:true:false");
+});
+
+test("kebab-case Boolean declarations expose one camelCase prop in setup and render", () => {
+  const Child = component(`<script setup>
+    const props = defineProps({ 'is-active': Boolean })
+    const keys = Object.keys(props).join(',')
+    </script><template><p>{{keys}}:{{'isActive' in props}}:{{isActive}}</p></template>`);
+  const { app } = mountTemplate("<Child is-active/><Child/>", { Child });
+  expect(Array.from(app.querySelectorAll("p"), p => p.textContent)).toEqual([
+    "isActive:true:true", "isActive:true:false",
+  ]);
+  const root = freshApp();
+  runtime.createApp(Child, { "is-active": "" }).mount(root.gui);
+  expect(root.app.textContent).toBe("isActive:true:true");
 });
 
 test("removing a longhand restores a shorthand; rejected overrides preserve valid declarations", () => {
@@ -642,7 +657,7 @@ test("TypeScript wrappers preserve defineEmits macro and local resolution", () =
   }
 });
 
-test.each(["optgroup", "div"])("moving an unbound select subtree (%s) keeps its options reactive", (tag) => {
+test.each(["div", "optgroup"])("moving div > %s from an unbound select keeps its options reactive", (tag) => {
   const { app, gui } = freshApp();
   const plain = gui.createSelect(), bound = gui.createSelect();
   const option = gui.createOption();
@@ -650,8 +665,10 @@ test.each(["optgroup", "div"])("moving an unbound select subtree (%s) keeps its 
     runtime.place(plain, gui);
     runtime.place(bound, gui);
     runtime.prepareSelect(bound);
+    const wrapper = gui.createDiv();
+    const moved = runtime.place(wrapper, plain);
     const group = tag === "div" ? gui.createDiv() : gui.createOptgroup();
-    const moved = runtime.place(group, plain);
+    runtime.place(group, wrapper);
     option.setValue("other");
     runtime.place(option, group);
     runtime.bindSelect(bound, () => "chosen");
@@ -662,6 +679,35 @@ test.each(["optgroup", "div"])("moving an unbound select subtree (%s) keeps its 
   runtime.optionsChanged(option);
   expect(app.querySelectorAll("select")[1].value).toBe("chosen");
   block.dispose();
+});
+
+test("a component expression can dispose its app before child setup", () => {
+  const show = signal(false);
+  let dispose!: () => void;
+  const Child = computed(() => {
+    dispose();
+    return { setup() { throw Error("child setup ran after disposal"); }, render: compileRender("<p/>") };
+  });
+  const { app, scope } = mountTemplate('<Child v-if="show"/>', { Child, show });
+  dispose = scope.dispose;
+  show.value = true;
+  expect(app.childNodes.length).toBe(0);
+});
+
+test("a select model can dispose its app during a read", () => {
+  const close = signal(false);
+  let dispose!: () => void;
+  const model = {
+    get picked() {
+      if (close.value) dispose();
+      return "a";
+    },
+  };
+  const { app, scope } = mountTemplate('<select v-model="model.picked"><option value="a"/></select>', { model });
+  dispose = scope.dispose;
+  expect(app.querySelector("select")!.value).toBe("a");
+  close.value = true;
+  expect(app.childNodes.length).toBe(0);
 });
 
 test.each([
@@ -692,6 +738,41 @@ test("a type import shadowed by a v-for alias is absent from the runnable module
   runtime.createApp(component(source, { format: (s: string) => s.toUpperCase(), cards: [card] })).mount(gui);
   expect(app.querySelector("b")?.textContent).toBe("card");
   expect(Array.from(app.querySelectorAll("p"), p => p.textContent)).toEqual(["A", "B"]);
+});
+
+test.each(["", 'v-for="row in [1]"'])("inline handlers with %s receive the event and elide a shadowed type import", (loop) => {
+  const source = `<script setup lang="ts">
+    import { $event } from "./types";
+    import { save } from "./values";
+    </script><template><button ${loop} @click="save($event)"/></template>`;
+  expect(compileSFC(source)).not.toContain('"./types"');
+  const { gui, app } = freshApp();
+  const events: string[] = [];
+  runtime.createApp(component(source, { save: (event: Event) => events.push(event.type) })).mount(gui);
+  app.querySelector("button")!.click();
+  expect(events).toEqual(["click"]);
+});
+
+test.each(["$event", "$event.save", "() => $event.save()"])("handler %s retains its setup binding", (handler) => {
+  const source = `<script setup lang="ts">import { $event } from "./values"</script>
+    <template><button @click="${handler}"/></template>`;
+  let calls = 0;
+  const save = () => { calls++; };
+  const { gui, app } = freshApp();
+  runtime.createApp(component(source, { $event: Object.assign(save, { save }) })).mount(gui);
+  app.querySelector("button")!.click();
+  expect(calls).toBe(1);
+});
+
+test.each(["index /* pos */", String.raw`\u0069ndex`])("parsed v-for alias %s shadows imports in rows and keys", alias => {
+  const source = `<script setup lang="ts">
+    import { index, third } from "./types";
+    const items = ["a", "b"];
+    </script><template><p v-for="(item, ${alias}, third /* unused */) in items" :key="index">{{ index }}:{{ third === undefined }}</p></template>`;
+  expect(compileSFC(source)).not.toContain('"./types"');
+  const { gui, app } = freshApp();
+  runtime.createApp(component(source)).mount(gui);
+  expect(Array.from(app.querySelectorAll("p"), p => p.textContent)).toEqual(["0:true", "1:true"]);
 });
 
 test("template-only imports survive in loop sources, keys, handlers, models and component tags", () => {

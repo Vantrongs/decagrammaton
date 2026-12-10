@@ -57,21 +57,10 @@ export function prepareSelect(select: SafeSelectElement) {
   track(select).model = {};
 }
 
-function isOptionOrGroup(node: object) {
-  return "setLabel" in node && "appendChild" in node;
-}
-
 export function moveSelectOwner(node: object, parent: object, previous?: object) {
-  const existing = owners.get(node);
-  let target = owners.get(parent);
-  if (!target) {
-    // Preserve the chain when a subtree containing options moves between selects.
-    if (!existing && !isOptionOrGroup(node) && !isOptionOrGroup(parent)) return;
-    target = track(parent);
-  }
-  const owner = existing ?? track(node);
+  const owner = track(node);
   const old = parent !== previous ? selection(owner) : undefined;
-  owner.parent = target;
+  owner.parent = track(parent);
   const next = selection(owner);
   if (old?.apply && old !== next) afterOptionChanges(old.apply);
   if (next?.apply) afterOptionChanges(next.apply);
@@ -102,7 +91,7 @@ export function bindSelect(select: SafeSelectElement, read: () => unknown) {
   watchEffect(
     () => {
       value = String(read() ?? "");
-      owner.apply!();
+      owner.apply?.();
     },
     { flush: "sync" },
   );

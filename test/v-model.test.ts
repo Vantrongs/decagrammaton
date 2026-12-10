@@ -254,14 +254,15 @@ describe("v-model DOM e2e", () => {
     expect(x.value).toBe("typing");
   });
 
-  test("select binds the chosen option value on change", () => {
+  test.each(["", ':multiple=" false "'])("select %s binds the chosen option value on change", (attribute) => {
     const sel = signal("b");
     const { app } = mountTemplate(
-      `<select v-model="sel"><option value="a">A</option><option value="b">B</option></select>`,
+      `<select ${attribute} v-model="sel"><option value="a">A</option><option value="b">B</option></select>`,
       { sel },
     );
     const select = app.querySelector("select") as HTMLSelectElement;
 
+    expect(select.multiple).toBe(false);
     expect(select.value).toBe("b"); // read: initial model
 
     select.value = "a";
@@ -285,7 +286,7 @@ describe("v-model DOM e2e", () => {
 });
 
 test("multi-selects and competing checked bindings fail at compile time", () => {
-  for (const attr of ["multiple", ':multiple="flag"'])
+  for (const attr of ["multiple", 'multiple="false"', ':multiple="flag"', ':multiple="true"'])
     expect(() => renderSource(`<select v-model="picked" ${attr}/>`)).toThrow(DecaCompileError);
   for (const type of ["checkbox", "radio"])
     for (const attr of ["checked", ':checked="flag"'])

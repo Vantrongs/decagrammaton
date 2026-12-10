@@ -182,6 +182,29 @@ test("ref preserves existing boxes and their scalar template updates", () => {
   scope.dispose();
 });
 
+test("readonly preserves nested ref identity through reads and deep watches of a cycle", () => {
+  const outer = reactivity.ref<unknown>();
+  const inner = signal(outer);
+  outer.value = inner;
+  const view = reactivity.readonly(outer);
+  expect(view.value).toBe(view.peek());
+  expect(view.value).toBe(reactivity.readonly(inner));
+  expect(reactivity.readonly(inner).value).toBe(view);
+  const seen: unknown[] = [];
+  const stop = reactivity.watch(view, value => { seen.push(value); }, { deep: true, flush: "sync" });
+  outer.value = 1;
+  stop();
+  outer.value = 2;
+  expect(seen).toEqual([1]);
+});
+
+test("ref wraps a plain object with value and peek properties", () => {
+  const plain = { value: 1, peek() { return this.value; } };
+  const wrapped = reactivity.ref(plain);
+  expect(reactivity.toRaw(wrapped.value)).toBe(plain);
+  expect(wrapped.value.peek()).toBe(1);
+});
+
 test("watching an object ref tracks replacements and opts into nested changes", () => {
   const source = reactivity.ref({ n: 1 });
   const shallow: number[] = [], deep: number[] = [];

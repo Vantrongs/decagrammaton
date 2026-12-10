@@ -8,7 +8,7 @@ import {
   NodeTypes,
 } from "@vue/compiler-core";
 import { DecaCompileError } from "../errors.ts";
-import { parseForValueAlias } from "./expression.ts";
+import { parseForIdentifier, parseForValueAlias } from "./expression.ts";
 import type { IRNode, IRElement, IRIf, IRFor, IRComponent, IRSlot, IRModel } from "./ir.ts";
 
 interface ForParseResultLike {
@@ -163,8 +163,8 @@ function transformFor(node: ElementNode, parsed: ForParseResultLike): IRFor {
     source: parsed.source.content,
     valueBinding: parseForValueAlias(value),
     valueAlias: value,
-    keyAlias: parsed.key?.content ?? null,
-    indexAlias: parsed.index?.content ?? null,
+    keyAlias: parsed.key ? parseForIdentifier(parsed.key.content) : null,
+    indexAlias: parsed.index ? parseForIdentifier(parsed.index.content) : null,
     keyExpr: keyBinding(node),
     children: [transformElement(node)],
   };
@@ -388,7 +388,7 @@ function buildModel(
   let staticValue: string | null = null;
 
   if (tag === "select") {
-    if (attrs.some((a) => a.name.toLowerCase() === "multiple"))
+    if (attrs.some(a => a.name.toLowerCase() === "multiple" && (!a.dynamic || a.value?.trim() !== "false")))
       throw new DecaCompileError("v-model supports only single-select elements; remove multiple.");
     kind = "select";
   } else if (tag === "input" && staticType === "checkbox") {

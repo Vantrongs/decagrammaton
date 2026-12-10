@@ -162,10 +162,18 @@ class ReadonlyRefView {
   peek() { return readonlyValue(this.#source.peek()); }
 }
 
+const readonlyRefs = new WeakMap<object, ReadonlyRefView>();
+
 export function readonly<T>(source: ReadonlySignal<T>): ReadonlyBox<ReadonlyValue<T>>;
 export function readonly<T extends object>(source: DeepSignal<T>): ReadonlyDeepSignal<T>;
 export function readonly(source: object): unknown {
-  return isSignal(source) ? new ReadonlyRefView(source) : readonlyImpl(source);
+  if (!isSignal(source)) return readonlyImpl(source);
+  let view = readonlyRefs.get(source);
+  if (!view) {
+    view = new ReadonlyRefView(source);
+    readonlyRefs.set(source, view);
+  }
+  return view;
 }
 
 function deepValue<T>(value: T): T {
@@ -188,7 +196,7 @@ class DeepRef<T> implements Signal<T> {
 }
 
 export function ref<T = any>(): Signal<T | undefined> & Ref<T | undefined>;
-export function ref<T extends ReadonlySignal<unknown>>(source: T): T;
+export function ref<T extends ReadonlySignal<unknown> & Readonly<Ref<unknown>>>(source: T): T;
 export function ref<T>(source: T): Signal<T> & Ref<T>;
 export function ref(source?: unknown): unknown {
   return isSignal(source) ? source : new DeepRef(source);

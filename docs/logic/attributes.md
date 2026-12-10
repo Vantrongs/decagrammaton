@@ -27,6 +27,8 @@ Prefix an attribute with `:` (shorthand for `v-bind:`) to evaluate its value as 
 
 Bound attributes are **reactive** — when a signal or computed read inside the expression changes, the attribute is updated (each binding is wrapped in a render effect).
 
+Omitting a numeric attribute or binding it to `null` or `undefined` skips its Ark setter. The attribute stays unset initially. Clearing a binding after a valid value leaves that value in place because Ark’s `SafeElement` exposes typed numeric setters without a generic attribute-removal method.
+
 Dynamic attribute *names* (`:[attrName]="x"`) are **not** supported — there'd be no attribute name to whitelist at build time, so they throw.
 
 ### Dynamic `class`

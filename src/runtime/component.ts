@@ -1,6 +1,7 @@
 import type { SafeDocument, TreeOperations } from "ark-of-atrahasis";
+import { camelizeProp } from "../prop-name.ts";
 import { getCurrentScope } from "../reactivity.ts";
-import { isRenderDisposed } from "./lifecycle.ts";
+import { isRenderDisposed, isScopeDisposed } from "./lifecycle.ts";
 import { createContext, createProps, type PropsOptions } from "./context.ts";
 import {
   createInstance,
@@ -42,7 +43,7 @@ export function createApp(
     mount(gui, container = gui) {
       const getters = Object.fromEntries(
         Object.keys(props).map((key) => [
-          key,
+          camelizeProp(key),
           () => (Object.hasOwn(props, key) ? props[key] : undefined),
         ]),
       );
@@ -67,8 +68,9 @@ export function createComponent(
   slots?: Slots,
   detached = false,
 ) {
-  const author = detached ? null : getCurrentInstance();
   const parentScope = getCurrentScope();
+  if (!detached && isScopeDisposed(parentScope)) return { ...group([]), dispose() {} };
+  const author = detached ? null : getCurrentInstance();
   const instance = createInstance(author);
   return mountFragment(
     () =>

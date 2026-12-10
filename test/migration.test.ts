@@ -193,6 +193,23 @@ test("prop factories are lazy per instance, and Function defaults retain identit
   expect(calls).toBe(2);
 });
 
+test("merged kebab-case defaults receive the props and a null factory receiver", () => {
+  const callback = () => 1;
+  const options = mergeDefaults(["base-value", "full-name", "on-save"], {
+    baseValue: "Ada",
+    "full-name": function (this: unknown, props: Record<string, unknown>) {
+      "use strict";
+      expect(this).toBeNull();
+      return props.baseValue + " Lovelace";
+    },
+    "on-save": callback,
+    "__skip_on-save": true,
+  });
+  const props = createProps({}, options);
+  expect(props.fullName).toBe("Ada Lovelace");
+  expect(props.onSave).toBe(callback);
+});
+
 test("quoted CSS declarations survive a semicolon inside the value", () => {
   const { app } = mountTemplate(`<p style="font-family: 'a;b'; color: red"/>`, {});
   const style = app.querySelector("p")!.style;

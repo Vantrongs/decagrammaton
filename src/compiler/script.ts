@@ -5,7 +5,7 @@ import {
 } from "@vue/compiler-sfc";
 import { ElementTypes, NodeTypes, walkIdentifiers, type ExpressionNode, type TemplateChildNode } from "@vue/compiler-core";
 import { camelize, capitalize } from "@vue/shared";
-import { forValueLocals, parseForValueAlias } from "./template/expression.ts";
+import { forValueLocals, parseForIdentifier, parseForValueAlias, parseHandler } from "./template/expression.ts";
 import { DecaCompileError } from "./errors.ts";
 import { parseSFC } from "./parse.ts";
 import { parse } from "acorn";
@@ -112,11 +112,11 @@ function protectBindings(source: string, names: Map<string, string>) {
 }
 
 // compileScript uses the template to retain runtime imports and to recognise
-// direct v-model targets. Its import scan does not give v-for aliases a scope.
+// direct v-model targets. Its import scan misses loop and inline handler scopes.
 function setupDescriptor(descriptor: SFCDescriptor): SFCDescriptor {
   const template = descriptor.template;
   if (!template) return parseSFC(descriptor.source + "\n<template/>", descriptor.filename);
-  if (!template.ast || !template.content.includes("v-for")) return descriptor;
+  if (!template.ast) return descriptor;
 
   const names = new Set<string>();
   const models = new Set<string>();
@@ -139,7 +139,7 @@ function setupDescriptor(descriptor: SFCDescriptor): SFCDescriptor {
       if (value?.type === NodeTypes.SIMPLE_EXPRESSION)
         for (const name of forValueLocals(parseForValueAlias(value.content))) locals.add(name);
       for (const alias of [key, index])
-        if (alias?.type === NodeTypes.SIMPLE_EXPRESSION) locals.add(alias.content);
+        if (alias?.type === NodeTypes.SIMPLE_EXPRESSION) locals.add(parseForIdentifier(alias.content));
     }
     if (node.tagType === ElementTypes.COMPONENT) {
       const tag = camelize(node.tag.split(".")[0]);
@@ -151,7 +151,10 @@ function setupDescriptor(descriptor: SFCDescriptor): SFCDescriptor {
     for (const prop of node.props) {
       if (prop.type !== NodeTypes.DIRECTIVE || prop === loop) continue;
       collect(prop.arg, locals);
-      collect(prop.exp, locals);
+      if (prop.name === "on" && prop.exp?.type === NodeTypes.SIMPLE_EXPRESSION &&
+          parseHandler(prop.exp.content).kind === "inline") {
+        collect(prop.exp, new Set([...locals, "$event"]));
+      } else collect(prop.exp, locals);
       if (prop.name === "model" && prop.exp?.type === NodeTypes.SIMPLE_EXPRESSION &&
           prop.exp.ast === null && !locals.has(prop.exp.content)) models.add(prop.exp.content);
     }
