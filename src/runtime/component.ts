@@ -1,5 +1,6 @@
 import type { SafeDocument, TreeOperations } from "ark-of-atrahasis";
 import { getCurrentScope } from "../reactivity.ts";
+import { isRenderDisposed, isScopeDisposed } from "./lifecycle.ts";
 import { createContext, createProps, type PropsOptions } from "./context.ts";
 import {
   createInstance,
@@ -7,6 +8,7 @@ import {
   runWithInstance,
 } from "./instance.ts";
 import {
+  group,
   mountFragment,
   type Factory,
   type Node,
@@ -65,23 +67,17 @@ export function createComponent(
   slots?: Slots,
   detached = false,
 ) {
-  const author = detached ? null : getCurrentInstance();
   const parentScope = getCurrentScope();
+  if (!detached && isScopeDisposed(parentScope)) return { ...group([]), dispose() {} };
+  const author = detached ? null : getCurrentInstance();
   const instance = createInstance(author);
-  const wrapped: Slots = {};
-  for (const [name, factory] of Object.entries(slots ?? {})) {
-    wrapped[name] = (target, anchor) =>
-      mountFragment(
-        () => runWithInstance(author, () => factory(target, anchor)),
-        getCurrentScope() ?? parentScope,
-      );
-  }
   return mountFragment(
     () =>
       runWithInstance(instance, () => {
         const props = createProps(getters, module.props);
         const ctx = createContext(module.setup(props, { expose() {} }), props);
-        return module.render(ctx, gui, parent, before, wrapped, props);
+        if (isRenderDisposed()) return group([]);
+        return module.render(ctx, gui, parent, before, slots, props);
       }),
     detached ? null : parentScope,
   );

@@ -114,15 +114,15 @@ test("sibling mounts share a sheet until its last owner disposes", () => {
   expect(failure).toMatchObject({ code: "POLICY_DENIED" });
 });
 
-test("the live outlet owns a slot component with the author's provide lineage", () => {
+test("the live slot outlet owns the component and shadows inherited provides", () => {
   let unmounts = 0;
   const shown = signal(true);
   const Leaf = {
     setup() {
       onUnmounted(() => unmounts++);
-      return { label: inject("label") };
+      return { label: inject("label"), inherited: inject("inherited") };
     },
-    render: compileRender("<b>{{label}}</b>"),
+    render: compileRender("<b>{{label}}:{{inherited}}</b>"),
   };
   const Child = {
     setup() {
@@ -134,17 +134,18 @@ test("the live outlet owns a slot component with the author's provide lineage", 
   const Parent = {
     setup() {
       provide("label", "author");
+      provide("inherited", "from author");
       return { Leaf, Child };
     },
     render: compileRender("<Child><Leaf/></Child>"),
   };
   const { gui, app } = freshApp();
   const stop = createApp(Parent).mount(gui);
-  expect(app.textContent).toBe("author");
+  expect(app.textContent).toBe("child:from author");
   shown.value = false;
   expect([unmounts, app.textContent]).toEqual([1, ""]);
   shown.value = true;
-  expect(app.textContent).toBe("author");
+  expect(app.textContent).toBe("child:from author");
   stop();
   stop();
   expect(unmounts).toBe(2);
@@ -190,6 +191,23 @@ test("prop factories are lazy per instance, and Function defaults retain identit
   expect(props.callback).toBe(fn);
   expect(createProps({}, options).item).not.toBe(value);
   expect(calls).toBe(2);
+});
+
+test("merged kebab-case defaults receive the props and a null factory receiver", () => {
+  const callback = () => 1;
+  const options = mergeDefaults(["base-value", "full-name", "on-save"], {
+    baseValue: "Ada",
+    "full-name": function (this: unknown, props: Record<string, unknown>) {
+      "use strict";
+      expect(this).toBeNull();
+      return props.baseValue + " Lovelace";
+    },
+    "on-save": callback,
+    "__skip_on-save": true,
+  });
+  const props = createProps({}, options);
+  expect(props.fullName).toBe("Ada Lovelace");
+  expect(props.onSave).toBe(callback);
 });
 
 test("quoted CSS declarations survive a semicolon inside the value", () => {

@@ -1,6 +1,6 @@
 import { test, expect, describe } from "bun:test";
 import { signal, createScope, runWithScope } from "../src/reactivity.ts";
-import { createProps, createContext, renderEffect } from "../src/runtime/index.ts";
+import { createProps, createContext, mergeDefaults, renderEffect } from "../src/runtime/index.ts";
 
 // ── Slice 6: props ───────────────────────────────────────────────────────────
 //
@@ -17,6 +17,18 @@ describe("createProps — the child-side prop proxy (slice 6)", () => {
     const props = createProps({ count: () => 42, msg: () => "hi" });
     expect(props.count).toBe(42);
     expect(props.msg).toBe("hi");
+  });
+
+  test("kebab-case getters expose one enumerable key and support both spellings", () => {
+    for (const declarations of [[], ["fooBar"]]) {
+      const props = createProps({ "foo-bar": () => "x" }, declarations);
+      expect(Object.keys(props)).toEqual(["fooBar"]);
+      for (const key of ["foo-bar", "fooBar"]) {
+        expect(key in props).toBe(true);
+        expect(Object.hasOwn(props, key)).toBe(true);
+        expect(props[key]).toBe("x");
+      }
+    }
   });
 
   test("an absent prop is undefined (Vue's semantics), not a thrown/inherited value", () => {
@@ -102,4 +114,37 @@ describe("createContext — setup state over props fall-through (slice 6)", () =
     const ctx = createContext({ count: signal(1) });
     expect(ctx.anything).toBeUndefined();
   });
+});
+
+test("union prop defaults run as factories unless explicitly skipped", () => {
+  const callback = () => "fallback";
+  const union = [String, Function];
+  const merged = mergeDefaults({ action: union }, { action: callback });
+  expect(merged.action).toMatchObject({ type: union, default: callback });
+  const props = createProps({}, {
+    ...merged,
+    single: { type: Function, default: callback },
+    skipped: { type: [Function, String], default: callback, skipFactory: true },
+  });
+  expect(props.action).toBe("fallback");
+  expect(props.single).toBe(callback);
+  expect(props.skipped).toBe(callback);
+});
+
+test("Boolean props distinguish absence, explicit undefined, and defaults", () => {
+  const props = createProps({ supplied: () => undefined }, {
+    missing: Boolean, supplied: Boolean, withDefault: { type: Boolean, default: undefined },
+    emptyDefault: { type: Boolean, default: "" },
+  });
+  expect(props.missing).toBe(false);
+  expect(props.supplied).toBeUndefined();
+  expect(props.withDefault).toBeUndefined();
+  expect(props.emptyDefault).toBe(true);
+});
+
+test("deleting or redefining a prop preserves its getter", () => {
+  const props = createProps({ a: () => 1 });
+  expect(() => { delete props.a; }).toThrow(/read-only/);
+  expect(() => Object.defineProperty(props, "a", { value: () => 2 })).toThrow(/read-only/);
+  expect(props.a).toBe(1);
 });

@@ -1,4 +1,4 @@
-import { watchStructure, withMountBatch } from "./lifecycle.ts";
+import { isScopeDisposed, watchStructure, withMountBatch } from "./lifecycle.ts";
 import type { TreeOperations } from "ark-of-atrahasis";
 import { getCurrentScope } from "../reactivity.ts";
 import { getCurrentInstance, runWithInstance } from "./instance.ts";
@@ -26,7 +26,11 @@ export function createIf(
       if (next === index) return;
       try {
         withMountBatch(() => {
-          const replacement =
+          const old = current;
+          current = undefined;
+          old?.dispose();
+          if (isScopeDisposed(scope)) return;
+          current =
             next >= 0
               ? mountFragment(
                   () =>
@@ -36,10 +40,7 @@ export function createIf(
                   scope,
                 )
               : undefined;
-          const old = current;
-          current = replacement;
           index = next;
-          old?.dispose();
         });
       } catch (error) {
         const failed = current;

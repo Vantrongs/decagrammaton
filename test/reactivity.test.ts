@@ -37,6 +37,7 @@ describe("reactivity re-export surface (slice 1)", () => {
     expect(doubled.value).toBe(4);
     s.value = 5;
     expect(doubled.value).toBe(10);
+    expect(() => Reflect.set(doubled, "value", 12)).toThrow(/readonly computed/);
   });
 
   test("renderEffect flushes SYNCHRONOUSLY (the recurring gotcha)", () => {
@@ -115,4 +116,106 @@ describe("counter e2e (slice 2)", () => {
     count.value = 5; // effect is torn down — the node must NOT change
     expect(text.textContent).toBe("0");
   });
+});
+
+test("ref is a sigrea signal with an untracked peek and deeply reactive replacements", () => {
+  const box = reactivity.ref({ n: 1 });
+  expect(reactivity.isSignal(box)).toBe(true);
+  expect(reactivity.isReactive(box)).toBe(false);
+  expect(Object.keys(box)).not.toContain("__v_isSignal");
+  const scope = createScope();
+  const values: number[] = [];
+  const peeked: number[] = [];
+  scope.run(() => {
+    renderEffect(() => values.push(box.value.n));
+    renderEffect(() => peeked.push(box.peek().n));
+  });
+  box.value = { n: 2 };
+  box.value.n++;
+  expect(values).toEqual([1, 2, 3]);
+  expect(peeked).toEqual([1]);
+  expect(box.peek()).toBe(reactivity.toValue(box));
+  const count = reactivity.ref<number>();
+  expect(count.value).toBeUndefined();
+  const changes: (number | undefined)[] = [];
+  scope.run(() => reactivity.watch(count, n => { changes.push(n); }, { flush: "sync" }));
+  count.value = 4;
+  expect(changes).toEqual([4]);
+  scope.dispose();
+});
+
+test("readonly signal views conceal their source and follow replacements", () => {
+  const count = reactivity.ref(1);
+  const readonlyCount = reactivity.readonly(count);
+  expect("source" in readonlyCount).toBe(false);
+  expect(Reflect.set(readonlyCount, "value", 9)).toBe(false);
+  expect(count.value).toBe(1);
+  count.value = 2;
+  expect(readonlyCount.peek()).toBe(2);
+
+  for (const source of [reactivity.ref({ n: 1 }), signal({ n: 1 })]) {
+    const view = reactivity.readonly(source);
+    expect("source" in view).toBe(false);
+    expect(Object.keys(view)).not.toContain("__v_isSignal");
+    Reflect.set(view.value, "n", 8);
+    Reflect.set(view.peek(), "n", 9);
+    expect(source.value.n).toBe(1);
+    source.value = { n: 2 };
+    expect([view.value.n, view.peek().n]).toEqual([2, 2]);
+  }
+});
+
+test("ref preserves existing boxes and their scalar template updates", () => {
+  const count = signal(1);
+  const three = computed(() => 3);
+  const writable = computed({ get: () => count.value, set: (n) => { count.value = n; } });
+  const view = reactivity.readonly(count);
+  for (const box of [count, three, writable, view])
+    expect(reactivity.ref(box)).toBe(box);
+  const { app, scope } = mountTemplate("{{ count }} {{ three }} {{ writable }} {{ view }}", {
+    count: reactivity.ref(count), three: reactivity.ref(three),
+    writable: reactivity.ref(writable), view: reactivity.ref(view),
+  });
+  expect(app.textContent).toBe("1 3 1 1");
+  reactivity.ref(writable).value = 4;
+  expect(app.textContent).toBe("4 3 4 4");
+  scope.dispose();
+});
+
+test("readonly preserves nested ref identity through reads and deep watches of a cycle", () => {
+  const outer = reactivity.ref<unknown>();
+  const inner = signal(outer);
+  outer.value = inner;
+  const view = reactivity.readonly(outer);
+  expect(view.value).toBe(view.peek());
+  expect(view.value).toBe(reactivity.readonly(inner));
+  expect(reactivity.readonly(inner).value).toBe(view);
+  const seen: unknown[] = [];
+  const stop = reactivity.watch(view, value => { seen.push(value); }, { deep: true, flush: "sync" });
+  outer.value = 1;
+  stop();
+  outer.value = 2;
+  expect(seen).toEqual([1]);
+});
+
+test("ref wraps a plain object with value and peek properties", () => {
+  const plain = { value: 1, peek() { return this.value; } };
+  const wrapped = reactivity.ref(plain);
+  expect(reactivity.toRaw(wrapped.value)).toBe(plain);
+  expect(wrapped.value.peek()).toBe(1);
+});
+
+test("watching an object ref tracks replacements and opts into nested changes", () => {
+  const source = reactivity.ref({ n: 1 });
+  const shallow: number[] = [], deep: number[] = [];
+  const scope = createScope();
+  scope.run(() => {
+    reactivity.watch(source, v => { shallow.push(v.n); }, { flush: "sync" });
+    reactivity.watch(source, v => { deep.push(v.n); }, { deep: true, flush: "sync" });
+  });
+  source.value.n = 2;
+  source.value = { n: 3 };
+  expect(shallow).toEqual([3]);
+  expect(deep).toEqual([2, 3]);
+  scope.dispose();
 });

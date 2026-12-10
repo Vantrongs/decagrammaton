@@ -56,7 +56,7 @@ export interface IRComponent {
   loc: SourceLocation;
   kind: "component";
   tag: string;
-  props: Array<{ name: string; value: string; dynamic: boolean }>;
+  props: Array<{ name: string; dynamic: boolean; value: string }>;
   slot: Array<IRNode> | null;
 }
 

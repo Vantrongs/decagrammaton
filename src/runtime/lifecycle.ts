@@ -6,11 +6,7 @@ import {
   onDispose,
   type Scope,
 } from "../reactivity.ts";
-import {
-  getCurrentInstance,
-  runWithInstance,
-  type ComponentInstance,
-} from "./instance.ts";
+import { runWithInstance } from "./instance.ts";
 
 export function isScopeDisposed(scope: Scope | undefined): boolean {
   while (scope) {
@@ -20,7 +16,12 @@ export function isScopeDisposed(scope: Scope | undefined): boolean {
   return false;
 }
 
+export function isRenderDisposed(): boolean {
+  return isScopeDisposed(getCurrentScope());
+}
+
 interface Batch {
+  registered: (() => void)[];
   mounted: (() => void)[];
   selections: Set<() => void>;
 }
@@ -32,17 +33,23 @@ export function afterOptionChanges(update: () => void) {
 export function withMountBatch<T>(mount: () => T, detached = false): T {
   const parent = currentBatch;
   const batch = (!detached && parent) || {
+    registered: [],
     mounted: [],
     selections: new Set<() => void>(),
   };
+  const registrationStart = batch.registered.length;
   currentBatch = batch;
   const start = batch.mounted.length;
   try {
     const result = mount();
+    for (let i = registrationStart; i < batch.registered.length; i++)
+      batch.mounted.push(batch.registered[i]);
     if (batch !== parent) {
       currentBatch = null;
       for (const update of batch.selections) update();
-      for (let i = batch.mounted.length - 1; i >= 0; i--) batch.mounted[i]();
+      runWithInstance(null, () => {
+        for (const hook of batch.mounted) hook();
+      });
     }
     return result;
   } catch (error) {
@@ -50,6 +57,7 @@ export function withMountBatch<T>(mount: () => T, detached = false): T {
     throw error;
   } finally {
     currentBatch = parent;
+    batch.registered.length = registrationStart;
   }
 }
 export function onMounted(cb: () => void): void {
@@ -59,12 +67,10 @@ export function onMounted(cb: () => void): void {
     );
   }
   const scope: Scope | undefined = getCurrentScope();
-  const instance: ComponentInstance | null = getCurrentInstance();
-  currentBatch.mounted.push(() => {
+  currentBatch.registered.push(() => {
     if (isScopeDisposed(scope)) return;
-    const run = () => runWithInstance(instance, cb);
-    if (scope) runWithScope(scope, run);
-    else run();
+    if (scope) runWithScope(scope, cb);
+    else cb();
   });
 }
 

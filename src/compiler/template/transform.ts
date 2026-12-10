@@ -8,7 +8,7 @@ import {
   NodeTypes,
 } from "@vue/compiler-core";
 import { DecaCompileError } from "../errors.ts";
-import { parseForValueAlias } from "./expression.ts";
+import { parseForIdentifier, parseForValueAlias } from "./expression.ts";
 import type { IRNode, IRElement, IRIf, IRFor, IRComponent, IRSlot, IRModel } from "./ir.ts";
 
 interface ForParseResultLike {
@@ -72,7 +72,8 @@ function collectIfGroup(
   const firstCond = conditionalDirective(first)!; // caller checked it's "if"
   branches.push({ condition: firstCond.exp, children: [transformElement(first)] });
 
-  let i = start + 1;
+  let next = start + 1;
+  let i = next;
   while (i < children.length) {
     const c = children[i];
 
@@ -83,12 +84,12 @@ function collectIfGroup(
       const cond = conditionalDirective(c);
       if (cond && cond.name === "else-if") {
         branches.push({ condition: cond.exp, children: [transformElement(c)] });
-        i++;
+        next = ++i;
         continue;
       }
       if (cond && cond.name === "else") {
         branches.push({ condition: null, children: [transformElement(c)] });
-        i++;
+        next = i + 1;
         break; // v-else terminates the chain
       }
     }
@@ -96,7 +97,7 @@ function collectIfGroup(
     break; // any other node ends the group
   }
 
-  return { node: { kind: "if", loc: first.loc, branches }, next: i };
+  return { node: { kind: "if", loc: first.loc, branches }, next };
 }
 
 // Return the conditional directive on an element, or null. Throws if v-if /
@@ -162,8 +163,8 @@ function transformFor(node: ElementNode, parsed: ForParseResultLike): IRFor {
     source: parsed.source.content,
     valueBinding: parseForValueAlias(value),
     valueAlias: value,
-    keyAlias: parsed.key?.content ?? null,
-    indexAlias: parsed.index?.content ?? null,
+    keyAlias: parsed.key ? parseForIdentifier(parsed.key.content) : null,
+    indexAlias: parsed.index ? parseForIdentifier(parsed.index.content) : null,
     keyExpr: keyBinding(node),
     children: [transformElement(node)],
   };
@@ -196,8 +197,6 @@ function transformChild(node: TemplateChildNode): IRNode | null {
       return transformElement(node);
 
     case NodeTypes.TEXT: {
-      // Collapse pure-whitespace text between elements away; keep real text.
-      if (node.content.trim() === "") return null;
       return { kind: "text", loc: node.loc, value: node.content };
     }
 
@@ -389,6 +388,8 @@ function buildModel(
   let staticValue: string | null = null;
 
   if (tag === "select") {
+    if (attrs.some(a => a.name.toLowerCase() === "multiple" && (!a.dynamic || a.value?.trim() !== "false")))
+      throw new DecaCompileError("v-model supports only single-select elements; remove multiple.");
     kind = "select";
   } else if (tag === "input" && staticType === "checkbox") {
     // A checkbox with a static `value` is Vue's ARRAY binding (checked ⇔ the
@@ -410,7 +411,10 @@ function buildModel(
     staticValue = staticValueAttr ?? "";
   }
 
-  if ((kind === "checkbox" || kind === "checkbox-array" || kind === "radio") && (number || trim)) {
+  const bindsChecked = kind === "checkbox" || kind === "checkbox-array" || kind === "radio";
+  if (bindsChecked && attrs.some((a) => a.name.toLowerCase() === "checked"))
+    throw new DecaCompileError("v-model owns checked on checkbox and radio inputs.");
+  if (bindsChecked && (number || trim)) {
     throw new DecaCompileError(
       `v-model .number/.trim modifiers are meaningless on a ${kind === "radio" ? "radio" : "checkbox"} <${node.tag}>.`,
     );
@@ -490,7 +494,7 @@ function transformComponent(node: ElementNode): IRComponent {
 
     props.push({
       name: prop.name,
-      value: prop.value?.content ?? "true",
+      value: prop.value?.content ?? "",
       dynamic: false,
     });
   }

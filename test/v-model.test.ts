@@ -22,14 +22,14 @@ describe("v-model codegen shape (string layer)", () => {
   test("text input: setValue read-effect + input write-back through the lvalue", () => {
     const src = renderSource(`<input v-model="text" />`);
     expect(src).toContain(`const n0 = gui.createInput();`);
-    expect(src).toContain(`renderEffect(() => n0.setValue(attributeString(_ctx.text)));`);
+    expect(src).toContain(`const next = attributeString(_ctx.text); if (n0.getValue() !== next) n0.setValue(next);`);
     expect(src).toContain(`on(n0, "input", () => { _ctx.text = n0.getValue(); });`);
   });
 
   test("textarea drives the same setValue/getValue pair on input", () => {
     const src = renderSource(`<textarea v-model="bio"></textarea>`);
     expect(src).toContain(`const n0 = gui.createTextarea();`);
-    expect(src).toContain(`renderEffect(() => n0.setValue(attributeString(_ctx.bio)));`);
+    expect(src).toContain(`const next = attributeString(_ctx.bio); if (n0.getValue() !== next) n0.setValue(next);`);
     expect(src).toContain(`on(n0, "input", () => { _ctx.bio = n0.getValue(); });`);
   });
 
@@ -62,7 +62,7 @@ describe("v-model codegen shape (string layer)", () => {
 
   test("a member lvalue prefixes correctly on both directions", () => {
     const src = renderSource(`<input v-model="form.name" />`);
-    expect(src).toContain(`renderEffect(() => n0.setValue(attributeString(_ctx.form.name)));`);
+    expect(src).toContain(`const next = attributeString(_ctx.form.name); if (n0.getValue() !== next) n0.setValue(next);`);
     expect(src).toContain(`on(n0, "input", () => { _ctx.form.name = n0.getValue(); });`);
   });
 });
@@ -254,14 +254,15 @@ describe("v-model DOM e2e", () => {
     expect(x.value).toBe("typing");
   });
 
-  test("select binds the chosen option value on change", () => {
+  test.each(["", ':multiple=" false "'])("select %s binds the chosen option value on change", (attribute) => {
     const sel = signal("b");
     const { app } = mountTemplate(
-      `<select v-model="sel"><option value="a">A</option><option value="b">B</option></select>`,
+      `<select ${attribute} v-model="sel"><option value="a">A</option><option value="b">B</option></select>`,
       { sel },
     );
     const select = app.querySelector("select") as HTMLSelectElement;
 
+    expect(select.multiple).toBe(false);
     expect(select.value).toBe("b"); // read: initial model
 
     select.value = "a";
@@ -283,3 +284,25 @@ describe("v-model DOM e2e", () => {
     expect(text.value).toBe("start");
   });
 });
+
+test("multi-selects and competing checked bindings fail at compile time", () => {
+  for (const attr of ["multiple", 'multiple="false"', ':multiple="flag"', ':multiple="true"'])
+    expect(() => renderSource(`<select v-model="picked" ${attr}/>`)).toThrow(DecaCompileError);
+  for (const type of ["checkbox", "radio"])
+    for (const attr of ["checked", ':checked="flag"'])
+      expect(() => renderSource(`<input type="${type}" value="x" ${attr} v-model="picked"/>`)).toThrow(/v-model owns checked/);
+});
+
+for (const tag of ["input", "textarea"] as const) {
+  test(tag + " keeps the caret in the middle after a v-model input event", () => {
+    const text = signal("ac");
+    const { app } = mountTemplate(`<${tag} v-model="text"/>`, { text });
+    const field = app.querySelector(tag)!;
+    field.value = "abc";
+    field.setSelectionRange(2, 2);
+    field.dispatchEvent(new Event("input"));
+    expect(text.value).toBe("abc");
+    expect(field.selectionStart).toBe(2);
+    expect(field.selectionEnd).toBe(2);
+  });
+}

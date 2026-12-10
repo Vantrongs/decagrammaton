@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { mountTemplate } from "./support.ts";
+import { compileRender, mountTemplate } from "./support.ts";
 import { signal } from "../src/reactivity.ts";
 
 // ── Slice 4: keyed v-for reconciler ──────────────────────────────────────────
@@ -164,4 +164,20 @@ describe("unkeyed v-for — positional patch (slice 4)", () => {
     expect(lis(app)[0]).toBe(nodes[0]); // node at 0 kept, its text became "b"
     expect(lis(app)[1]).toBe(nodes[1]);
   });
+});
+
+test("a write to the third array alias cannot escape to an outer binding", () => {
+  const outer = signal("outer");
+  const Child = {
+    setup(props: Record<string, unknown>) {
+      expect(props.index).toBeUndefined();
+      expect(props.write as () => void).toThrow(/third v-for alias is read-only/);
+      return {};
+    },
+    render: compileRender("<b/>"),
+  };
+  mountTemplate('<Child v-for="(row, key, index) in [1]" :index="index" :write="() => index = row"/>', {
+    Child, index: outer,
+  }).scope.dispose();
+  expect(outer.value).toBe("outer");
 });

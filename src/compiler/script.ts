@@ -3,9 +3,12 @@ import {
   type BindingMetadata,
   type SFCDescriptor,
 } from "@vue/compiler-sfc";
+import { ElementTypes, NodeTypes, walkIdentifiers, type ExpressionNode, type TemplateChildNode } from "@vue/compiler-core";
+import { camelize, capitalize } from "@vue/shared";
+import { forValueLocals, parseForIdentifier, parseForValueAlias, parseHandler } from "./template/expression.ts";
 import { DecaCompileError } from "./errors.ts";
 import { parseSFC } from "./parse.ts";
-import { parse, tokTypes } from "acorn";
+import { parse } from "acorn";
 import ts from "typescript";
 export function transpileScript(script: string): string {
   const result = ts.transpileModule(script, {
@@ -13,7 +16,7 @@ export function transpileScript(script: string): string {
     compilerOptions: {
       target: ts.ScriptTarget.ESNext,
       module: ts.ModuleKind.ESNext,
-      verbatimModuleSyntax: true,
+      verbatimModuleSyntax: false,
     },
   });
   if (result.diagnostics?.length)
@@ -108,6 +111,64 @@ function protectBindings(source: string, names: Map<string, string>) {
   });
 }
 
+// compileScript uses the template to retain runtime imports and to recognise
+// direct v-model targets. Its import scan misses loop and inline handler scopes.
+function setupDescriptor(descriptor: SFCDescriptor): SFCDescriptor {
+  const template = descriptor.template;
+  if (template && !template.ast) return descriptor;
+
+  const names = new Set<string>();
+  const models = new Set<string>();
+  function collect(exp: ExpressionNode | undefined, locals: Set<string>) {
+    if (exp?.type !== NodeTypes.SIMPLE_EXPRESSION || exp.isStatic) return;
+    if (exp.ast) {
+      walkIdentifiers(exp.ast, ({ name }) => {
+        if (!locals.has(name)) names.add(name);
+      });
+    } else if (exp.ast === null && !locals.has(exp.content)) names.add(exp.content);
+  }
+  function visit(node: TemplateChildNode, locals: Set<string>) {
+    if (node.type === NodeTypes.INTERPOLATION) collect(node.content, locals);
+    if (node.type !== NodeTypes.ELEMENT) return;
+    const loop = node.props.find(p => p.type === NodeTypes.DIRECTIVE && p.name === "for");
+    if (loop?.type === NodeTypes.DIRECTIVE && loop.forParseResult) {
+      const { source, value, key, index } = loop.forParseResult;
+      collect(source, locals);
+      locals = new Set(locals);
+      if (value?.type === NodeTypes.SIMPLE_EXPRESSION)
+        for (const name of forValueLocals(parseForValueAlias(value.content))) locals.add(name);
+      for (const alias of [key, index])
+        if (alias?.type === NodeTypes.SIMPLE_EXPRESSION) locals.add(parseForIdentifier(alias.content));
+    }
+    if (node.tagType === ElementTypes.COMPONENT) {
+      const tag = camelize(node.tag.split(".")[0]);
+      for (const name of [tag, capitalize(tag)]) {
+        if (locals.has(name)) break;
+        names.add(name);
+      }
+    }
+    for (const prop of node.props) {
+      if (prop.type !== NodeTypes.DIRECTIVE || prop === loop) continue;
+      collect(prop.arg, locals);
+      if (prop.name === "on" && prop.exp?.type === NodeTypes.SIMPLE_EXPRESSION &&
+          parseHandler(prop.exp.content).kind === "inline") {
+        collect(prop.exp, new Set([...locals, "$event"]));
+      } else collect(prop.exp, locals);
+      if (prop.name === "model" && prop.exp?.type === NodeTypes.SIMPLE_EXPRESSION &&
+          prop.exp.ast === null && !locals.has(prop.exp.content)) models.add(prop.exp.content);
+    }
+    for (const child of node.children) visit(child, locals);
+  }
+  const locals = new Set<string>();
+  for (const child of template?.ast?.children ?? []) visit(child, locals);
+  const uses = [...names].map(name => `{{ ${name} }}`).join("") +
+    [...models].map(name => `<input v-model="${name}"/>`).join("");
+  return {
+    ...descriptor,
+    template: parseSFC(`<template>${uses}</template>`, descriptor.filename).template,
+  };
+}
+
 export function compileSetup(descriptor: SFCDescriptor, id: string) {
   if (descriptor.script)
     throw new DecaCompileError(
@@ -122,7 +183,7 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
       bindings: {} as BindingMetadata,
     };
   try {
-    const setup = descriptor.scriptSetup;
+    const setup = descriptor.scriptSetup!;
     if ("lang" in setup.attrs && typeof setup.attrs.lang !== "string")
       throw new DecaCompileError("Missing <script setup> language.");
     if (setup.lang !== undefined && setup.lang !== "js" && setup.lang !== "ts")
@@ -130,21 +191,12 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
         `Unsupported <script setup> language: ${setup.lang}`,
       );
     const reserved = new Set<string>();
-    const authored = parse(
-      setup.lang === "ts" ? transpileScript(setup.content) : setup.content,
-      {
-        ecmaVersion: "latest",
-        sourceType: "module",
-        onToken(token) {
-          if (
-            token.type === tokTypes.name &&
-            "value" in token &&
-            typeof token.value === "string"
-          )
-            reserved.add(token.value);
-        },
-      },
-    );
+    const authored = ts.createSourceFile("setup.ts", setup.content, ts.ScriptTarget.Latest);
+    function reserve(node: ts.Node) {
+      if (ts.isIdentifier(node)) reserved.add(node.text);
+      ts.forEachChild(node, reserve);
+    }
+    reserve(authored);
     if (reserved.has("defineEmits")) {
       withSetupProgram(setup.content, (_, program, ast) => {
         const checker = program.getTypeChecker();
@@ -177,10 +229,10 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
     // first authored statement also imports from decagrammaton/runtime.
     let helperModule = "decagrammaton:generated";
     while (
-      authored.body.some(
+      authored.statements.some(
         (stmt) =>
-          stmt.type === "ImportDeclaration" &&
-          stmt.source.value === helperModule,
+          ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) &&
+          stmt.moduleSpecifier.text === helperModule,
       )
     )
       helperModule += "_";
@@ -190,7 +242,9 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
       genDefaultAs: bindingName,
       templateOptions: { compilerOptions: { runtimeModuleName: helperModule } },
     };
-    const compiled = compileScript(descriptor, options);
+    const lower = (input: SFCDescriptor) =>
+      compileScript(setup.lang === "ts" ? setupDescriptor(input) : input, options);
+    const compiled = lower(descriptor);
     const original = ts.createSourceFile(
       "compiled.ts",
       compiled.content,
@@ -246,9 +300,10 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
         applyEdits(descriptor.source, edits),
         descriptor.filename,
       );
-      lowered = compileScript(protectedDescriptor, options).content;
+      lowered = lower(protectedDescriptor).content;
     }
-    let content = transpileScript(lowered);
+    let content = setup.lang === "ts" ? transpileScript(lowered) : lowered;
+    if (setup.lang !== "ts") parse(content, { ecmaVersion: "latest", sourceType: "module" });
     if (privateNames.size) {
       // Rename the now-unambiguous generated imports by symbol, then restore
       // the authored names (including the setup result's shorthand keys).

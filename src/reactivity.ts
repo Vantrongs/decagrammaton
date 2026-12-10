@@ -9,9 +9,11 @@
 // straight from sigrea: `signal(0).value`, `computed(() => ...).value`.
 
 import {
+  isSignal,
   signal as signalImpl,
   computed as computedImpl,
   readonly as readonlyImpl,
+  readonlyDeepSignal as readonlyDeepSignalImpl,
   toSignal as toSignalImpl,
   deepSignal as deepSignalImpl,
 } from "@sigrea/core";
@@ -85,18 +87,14 @@ export {
 // `signal`/`shallowRef`, `computed`, `readonly` (signal overload) and `toRef`
 // all hand back sigrea boxes read via `.value` in templates, so all four need
 // Vue's `RefSymbol` brand for Volar to unwrap them (see the `import type { Ref }`
-// note above). We re-type each by intersecting the sigrea box with `Ref<T>`.
-// The intersection keeps everything: it stays assignable to sigrea's `Signal` /
-// `Computed` (so `watch()` still accepts it), keeps `.peek()`, and adds the
-// brand. Readonly variants intersect with `Readonly<Ref<T>>` instead — the
-// `readonly` mapped modifier drops the `.value` setter, so the box unwraps in
-// templates AND keeps `.value` read-only (`ReadonlySignal` alone would unwrap to
-// a plain object; a bare `Ref` would wrongly make `.value` writable).
+// note above). sigrea's Computed declares a setter for both overloads, so the
+// getter-only overload explicitly redeclares value as readonly.
 //
-// The runtime binding is the untouched sigrea function — only the visible type
-// changes (the `as unknown as …` cast), so `dist/*.js` carries zero Vue imports.
+// The brand is type-only, so the runtime needs no Vue imports.
 type ShallowRefBox<T> = Signal<T> & Ref<T>;
-type ComputedBox<T> = Computed<T> & Ref<T>;
+interface ComputedBox<T> extends Computed<T>, Readonly<Ref<T>> {
+  readonly value: T;
+}
 type ReadonlyBox<T> = ReadonlySignal<T> & Readonly<Ref<T>>;
 
 type SignalFn = {
@@ -105,12 +103,11 @@ type SignalFn = {
 };
 type ComputedFn = {
   <T>(getter: () => T): ComputedBox<T>;
-  <T>(options: { get: () => T; set: (value: T) => void }): ComputedBox<T>;
+  <T>(options: { get: () => T; set: (value: T) => void }): Computed<T> & Ref<T>;
 };
-type ReadonlyFn = {
-  <T>(source: Signal<T> | Computed<T>): ReadonlyBox<T>;
-  <T extends object>(source: DeepSignal<T>): ReadonlyDeepSignal<T>;
-};
+type ReadonlyValue<T> = T extends ReadonlySignal<infer V> & Readonly<Ref<unknown>>
+  ? ReadonlyBox<ReadonlyValue<V>>
+  : ReadonlyDeepSignal<T>;
 type ToSignalFn = <TSource extends object, TKey extends keyof TSource>(
   source: TSource,
   key: TKey,
@@ -119,7 +116,6 @@ type ToSignalFn = <TSource extends object, TKey extends keyof TSource>(
 export const signal = signalImpl as unknown as SignalFn;
 export { signal as shallowRef }; // Vue 3: signal tracks only root `.value`, like shallowRef.
 export const computed = computedImpl as unknown as ComputedFn;
-export const readonly = readonlyImpl as unknown as ReadonlyFn;
 export const toSignal = toSignalImpl as unknown as ToSignalFn;
 export { toSignal as toRef }; // Vue 3.
 
@@ -149,22 +145,59 @@ export type {
   Cleanup,
 } from "@sigrea/core";
 
-// ── ref: the one Vue 3 primitive sigrea has no name for ──────────────────────
-//
-// sigrea gives us `signal` (a shallow `.value` box) and `deepSignal` (a deep
-// reactive proxy, accessed directly — no `.value`). Vue's `ref` is the hybrid:
-// a `.value` box whose object contents stay deeply reactive, *including across
-// reassignment* — `r.value = {…}; r.value.x = 1` still triggers.
-//
-// `signal(deepSignal(x))` fails that last part: signal's setter stores the raw
-// object on reassign, so the new object isn't deep-wrapped. deepSignal's own get
-// trap DOES re-wrap raw values on read, so we build ref *on* deepSignal instead:
-// a deep proxy shaped `{ value }`. The `__v_isSignal` marker is what sigrea's
-// `isSignal` checks (`src["__v_isSignal"] === true`) — the template unwrap in
-// createContext keys off `isSignal`, so without it `{{ r }}` renders
-// `[object Object]`. sigrea's `SignalFlags` enum is type-only (not a runtime
-// export), so the string is written literally here; it is sigrea's interop
-// contract, mirroring Vue's own `__v_isRef` template marker.
-export function ref<T>(source: T): Ref<T> {
-  return deepSignalImpl({ value: source, __v_isSignal: true }) as unknown as Ref<T>;
+function readonlyValue(value: unknown): unknown {
+  if (isSignal(value)) return readonly(value);
+  return value !== null && typeof value === "object" ? readonlyDeepSignalImpl(value) : value;
+}
+
+class ReadonlyRefView {
+  #source: ReadonlySignal<unknown>;
+
+  constructor(source: ReadonlySignal<unknown>) {
+    this.#source = source;
+  }
+
+  get __v_isSignal() { return true; }
+  get value() { return readonlyValue(this.#source.value); }
+  peek() { return readonlyValue(this.#source.peek()); }
+}
+
+const readonlyRefs = new WeakMap<object, ReadonlyRefView>();
+
+export function readonly<T>(source: ReadonlySignal<T>): ReadonlyBox<ReadonlyValue<T>>;
+export function readonly<T extends object>(source: DeepSignal<T>): ReadonlyDeepSignal<T>;
+export function readonly(source: object): unknown {
+  if (!isSignal(source)) return readonlyImpl(source);
+  let view = readonlyRefs.get(source);
+  if (!view) {
+    view = new ReadonlyRefView(source);
+    readonlyRefs.set(source, view);
+  }
+  return view;
+}
+
+function deepValue<T>(value: T): T {
+  return value !== null && typeof value === "object" && !isSignal(value)
+    ? deepSignalImpl(value) as T
+    : value;
+}
+
+class DeepRef<T> implements Signal<T> {
+  #signal: Signal<T>;
+
+  constructor(value: T) {
+    this.#signal = signalImpl(deepValue(value));
+  }
+
+  get __v_isSignal() { return true; }
+  get value() { return this.#signal.value; }
+  set value(next: T) { this.#signal.value = deepValue(next); }
+  peek() { return this.#signal.peek(); }
+}
+
+export function ref<T = any>(): Signal<T | undefined> & Ref<T | undefined>;
+export function ref<T extends ReadonlySignal<unknown> & Readonly<Ref<unknown>>>(source: T): T;
+export function ref<T>(source: T): Signal<T> & Ref<T>;
+export function ref(source?: unknown): unknown {
+  return isSignal(source) ? source : new DeepRef(source);
 }

@@ -289,34 +289,44 @@ export function forValueLocals(binding: ForValueBinding): Array<string> {
   return binding.kind === "identifier" ? [binding.name] : binding.entries.map((e) => e.local);
 }
 
-// Rewrite an `@event` handler, matching Vue's two handler shapes:
-//   - a method/function reference (`inc`, `obj.method`, `() => count++`) is
-//     passed through prefixed — it IS the handler.
-//   - an inline statement (`count++`, `show = !show`, `inc()`) is wrapped into
-//     `$event => (...)` so it runs on every event, with `$event` in scope.
+export function parseForIdentifier(alias: string): string {
+  const binding = parseForValueAlias(alias);
+  if (binding.kind !== "identifier")
+    throw new DecaCompileError(`Expected an identifier for the v-for key or index, got ${JSON.stringify(alias)}.`);
+  return binding.name;
+}
+
 function ungroup(node: AcornNode): AcornNode {
   while (node.type === "ParenthesizedExpression") node = (node as AnyNode & { expression: AcornNode }).expression;
   return node;
 }
-export function rewriteHandler(expression: string, aliases?: Aliases, contextNames?: ReadonlySet<string>): string {
+export function parseHandler(expression: string) {
   const trimmed = expression.trim();
   if (trimmed === "") {
     throw new DecaCompileError("Empty event handler.");
   }
 
   const ast = parseExpression(trimmed);
-  const type = ungroup(ast).type;
-  if (
-    type === "Identifier" ||
-    type === "MemberExpression" ||
-    type === "ArrowFunctionExpression" ||
-    type === "FunctionExpression"
-  ) {
-    return prefix(trimmed, new Set(), ast, aliases, contextNames);
-  }
+  const node = ungroup(ast) as AnyNode;
+  if (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression")
+    return { trimmed, ast, kind: "function" as const };
+  if (node.type === "Identifier")
+    return { trimmed, ast, kind: "identifier" as const };
+  if (node.type === "MemberExpression" || (node.type === "ChainExpression" && node.expression.type === "MemberExpression"))
+    return { trimmed, ast, kind: "member" as const };
+  return { trimmed, ast, kind: "inline" as const };
+}
 
-  const inner = prefix(trimmed, new Set(["$event"]), ast, aliases, contextNames);
-  return `$event => (${inner})`;
+export function rewriteHandler(expression: string, aliases?: Aliases, contextNames?: ReadonlySet<string>): string {
+  const { trimmed, ast, kind } = parseHandler(expression);
+  const locals = new Set(kind === "inline" ? ["$event"] : []);
+  const body = prefix(trimmed, locals, ast, aliases, contextNames);
+  switch (kind) {
+    case "function": return body;
+    case "identifier": return `$event => { const handler = ${body}; handler?.($event); }`;
+    case "member": return `$event => (${body})?.($event)`;
+    case "inline": return `$event => (${body})`;
+  }
 }
 
 // Rewrite a `v-model` target expression. It must be an assignable lvalue,

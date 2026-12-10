@@ -30,52 +30,57 @@ export function modelArrayToggle(
 }
 
 interface Selection {
-  select: SafeSelectElement;
   apply?: () => void;
 }
-const owners = new WeakMap<object, Selection>();
-export function prepareSelect(select: SafeSelectElement) {
-  owners.set(select, { select });
+
+interface Owner {
+  parent?: Owner;
+  model?: Selection;
 }
-const children = new WeakMap<object, Set<object>>();
-export function moveSelectOwner(
-  node: object,
-  parent: object,
-  previous?: object,
-) {
-  if (parent !== previous) {
-    if (previous) children.get(previous)?.delete(node);
-    let siblings = children.get(parent);
-    if (!siblings) children.set(parent, (siblings = new Set()));
-    siblings.add(node);
-    const next = owners.get(parent);
-    const old = owners.get(node);
-    if (old?.select !== node && old !== next) {
-      // Descendants inherit the new select when their enclosing block moves.
-      const pending = [node];
-      while (pending.length) {
-        const item = pending.pop()!;
-        if (owners.get(item) !== old) continue;
-        if (next) owners.set(item, next);
-        else owners.delete(item);
-        for (const child of children.get(item) ?? []) pending.push(child);
-      }
-      if (old?.apply) afterOptionChanges(old.apply);
-    }
+const owners = new WeakMap<object, Owner>();
+
+function track(node: object): Owner {
+  let owner = owners.get(node);
+  if (!owner) {
+    owner = {};
+    owners.set(node, owner);
   }
-  optionsChanged(node);
+  return owner;
 }
-export function releaseSelectOwner(node: object, parent: object) {
-  children.get(parent)?.delete(node);
-  optionsChanged(node);
+
+function selection(owner?: Owner): Selection | undefined {
+  while (owner && !owner.model) owner = owner.parent;
+  return owner?.model;
+}
+
+export function prepareSelect(select: SafeSelectElement) {
+  track(select).model = {};
+}
+
+export function moveSelectOwner(node: object, parent: object, previous?: object) {
+  const owner = track(node);
+  const old = parent !== previous ? selection(owner) : undefined;
+  owner.parent = track(parent);
+  const next = selection(owner);
+  if (old?.apply && old !== next) afterOptionChanges(old.apply);
+  if (next?.apply) afterOptionChanges(next.apply);
+}
+
+export function releaseSelectOwner(node: object) {
+  const owner = owners.get(node);
+  if (!owner) return;
+  const update = selection(owner)?.apply;
+  if (update) afterOptionChanges(update);
+  owner.parent = undefined;
   owners.delete(node);
 }
+
 export function optionsChanged(node: object) {
-  const update = owners.get(node)?.apply;
+  const update = selection(owners.get(node))?.apply;
   if (update) afterOptionChanges(update);
 }
 export function bindSelect(select: SafeSelectElement, read: () => unknown) {
-  const owner = owners.get(select)!;
+  const owner = owners.get(select)!.model!;
   let value = "";
   owner.apply = () => {
     if (owner.apply) select.setValue(value);
@@ -86,7 +91,7 @@ export function bindSelect(select: SafeSelectElement, read: () => unknown) {
   watchEffect(
     () => {
       value = String(read() ?? "");
-      owner.apply!();
+      owner.apply?.();
     },
     { flush: "sync" },
   );

@@ -25,13 +25,6 @@ describe("transpileScript — the raw TS→JS unit", () => {
     expect(js).toContain("n.value++");
   });
 
-  test("preserves imports even when only referenced from the template", () => {
-    // verbatimModuleSyntax keeps `ref` — TS would otherwise elide it as unused,
-    // since the template (not the script body) is what references it.
-    const js = transpileScript(`import { ref } from "decagrammaton";`);
-    expect(js).toContain(`import { ref } from "decagrammaton"`);
-  });
-
   test("type-only import + a value import both handled", () => {
     const js = transpileScript(
       `import { ref } from "decagrammaton";\n` +
@@ -94,6 +87,7 @@ describe("compileSetup — lowering a TS <script setup>", () => {
     );
     const { content } = compileSetup(descriptor, "test");
     expect(content).toContain("const count = ref(0)");
+    expect(content).not.toContain("use strict");
   });
 });
 
@@ -149,4 +143,22 @@ describe("TS SFC — live behavior against real DOM", () => {
     button.click();
     expect(button.textContent).toBe("1");
   });
+});
+
+test.each(["<template>", '<template lang="html">'])("%s retains a template-used import and elides a value-syntax type import", (openingTag) => {
+  const code = compileSFC(`<script setup lang="ts">
+import { ComponentModule, ref } from "decagrammaton";
+const x: ComponentModule | null = null;
+</script>${openingTag}{{ ref(x).value }}</template>`);
+  expect(code).toContain('import { ref } from "decagrammaton"');
+  expect(code).not.toContain("ComponentModule");
+});
+
+test("script-only TS components elide imports used solely in annotations", () => {
+  const code = compileSFC(`<script setup lang="ts">
+import { ComponentModule } from "decagrammaton";
+const x: ComponentModule | null = null;
+</script>`);
+  expect(code).not.toContain("ComponentModule");
+  expect(code).toContain("const x = null");
 });
