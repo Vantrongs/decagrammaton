@@ -53,6 +53,19 @@ test("destructured prop aliases respect loop and arrow scopes", () => {
   expect(app.textContent).toBe("fallbackrowarrow");
 });
 
+test("quoted kebab-case prop destructuring stays reactive in setup and template", () => {
+  const Child = component(`<script setup lang="ts">
+    const { "foo-bar": fooBar = "fallback" } = defineProps<{ "foo-bar"?: string }>()
+    const read = () => fooBar
+    </script><template><p>{{ read() }}:{{ fooBar }}</p></template>`);
+  const value = ref("first");
+  const { app } = mountTemplate('<Child/><Child foo-bar="given"/><Child :foo-bar="value"/>', { Child, value });
+  const rows = () => Array.from(app.querySelectorAll("p"), p => p.textContent);
+  expect(rows()).toEqual(["fallback:fallback", "given:given", "first:first"]);
+  value.value = "second";
+  expect(rows()).toEqual(["fallback:fallback", "given:given", "second:second"]);
+});
+
 async function checkPropsInvalidation(transitive: boolean) {
   const dir = mkdtempSync("/tmp/decagrammaton-");
   const file = resolve(dir, transitive ? "base.ts" : "props.ts");

@@ -1,5 +1,4 @@
 import type { SafeDocument, TreeOperations } from "ark-of-atrahasis";
-import { camelizeProp } from "../prop-name.ts";
 import { getCurrentScope } from "../reactivity.ts";
 import { isRenderDisposed, isScopeDisposed } from "./lifecycle.ts";
 import { createContext, createProps, type PropsOptions } from "./context.ts";
@@ -43,7 +42,7 @@ export function createApp(
     mount(gui, container = gui) {
       const getters = Object.fromEntries(
         Object.keys(props).map((key) => [
-          camelizeProp(key),
+          key,
           () => (Object.hasOwn(props, key) ? props[key] : undefined),
         ]),
       );

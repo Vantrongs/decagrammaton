@@ -105,7 +105,7 @@ type ComputedFn = {
   <T>(getter: () => T): ComputedBox<T>;
   <T>(options: { get: () => T; set: (value: T) => void }): Computed<T> & Ref<T>;
 };
-type ReadonlyValue<T> = T extends ReadonlySignal<infer V>
+type ReadonlyValue<T> = T extends ReadonlySignal<infer V> & Readonly<Ref<unknown>>
   ? ReadonlyBox<ReadonlyValue<V>>
   : ReadonlyDeepSignal<T>;
 type ToSignalFn = <TSource extends object, TKey extends keyof TSource>(

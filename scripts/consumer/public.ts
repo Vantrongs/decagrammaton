@@ -25,6 +25,12 @@ export function checkRefs() {
   const plain = { value: 1, peek() { return "plain"; } };
   const object: typeof plain = ref(plain).value;
   object.peek().toUpperCase();
+  const plainView = readonly(ref({ value: 1, peek: () => 1, label: "plain" }));
+  const label: string = plainView.value.label;
+  const nested = readonly(signal(count));
+  const nestedValue: number = nested.value.value;
+  // @ts-expect-error The nested ref is readonly through the outer view.
+  nested.value.value = 2;
   const doubled = computed(() => count.value * 2);
   // @ts-expect-error Getter-only computed values are readonly.
   doubled.value = 2;
@@ -37,5 +43,5 @@ export function checkRefs() {
   sameView.value = 2;
   const writable = computed({ get: () => count.value, set: (n) => { count.value = n; } });
   ref(writable).value = 2;
-  return { value, optional };
+  return { value, optional, label, nestedValue };
 }

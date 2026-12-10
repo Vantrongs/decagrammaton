@@ -19,6 +19,18 @@ describe("createProps — the child-side prop proxy (slice 6)", () => {
     expect(props.msg).toBe("hi");
   });
 
+  test("kebab-case getters expose one enumerable key and support both spellings", () => {
+    for (const declarations of [[], ["fooBar"]]) {
+      const props = createProps({ "foo-bar": () => "x" }, declarations);
+      expect(Object.keys(props)).toEqual(["fooBar"]);
+      for (const key of ["foo-bar", "fooBar"]) {
+        expect(key in props).toBe(true);
+        expect(Object.hasOwn(props, key)).toBe(true);
+        expect(props[key]).toBe("x");
+      }
+    }
+  });
+
   test("an absent prop is undefined (Vue's semantics), not a thrown/inherited value", () => {
     const props = createProps({ count: () => 1 });
     expect(props.missing).toBeUndefined();

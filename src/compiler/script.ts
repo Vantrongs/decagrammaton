@@ -115,8 +115,7 @@ function protectBindings(source: string, names: Map<string, string>) {
 // direct v-model targets. Its import scan misses loop and inline handler scopes.
 function setupDescriptor(descriptor: SFCDescriptor): SFCDescriptor {
   const template = descriptor.template;
-  if (!template) return parseSFC(descriptor.source + "\n<template/>", descriptor.filename);
-  if (!template.ast) return descriptor;
+  if (template && !template.ast) return descriptor;
 
   const names = new Set<string>();
   const models = new Set<string>();
@@ -161,12 +160,13 @@ function setupDescriptor(descriptor: SFCDescriptor): SFCDescriptor {
     for (const child of node.children) visit(child, locals);
   }
   const locals = new Set<string>();
-  for (const child of template.ast.children) visit(child, locals);
+  for (const child of template?.ast?.children ?? []) visit(child, locals);
   const uses = [...names].map(name => `{{ ${name} }}`).join("") +
     [...models].map(name => `<input v-model="${name}"/>`).join("");
-  return parseSFC(applyEdits(descriptor.source, [{
-    start: template.loc.start.offset, end: template.loc.end.offset, text: uses,
-  }]), descriptor.filename);
+  return {
+    ...descriptor,
+    template: parseSFC(`<template>${uses}</template>`, descriptor.filename).template,
+  };
 }
 
 export function compileSetup(descriptor: SFCDescriptor, id: string) {
@@ -183,7 +183,6 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
       bindings: {} as BindingMetadata,
     };
   try {
-    if (descriptor.scriptSetup.lang === "ts") descriptor = setupDescriptor(descriptor);
     const setup = descriptor.scriptSetup!;
     if ("lang" in setup.attrs && typeof setup.attrs.lang !== "string")
       throw new DecaCompileError("Missing <script setup> language.");
@@ -243,7 +242,9 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
       genDefaultAs: bindingName,
       templateOptions: { compilerOptions: { runtimeModuleName: helperModule } },
     };
-    const compiled = compileScript(descriptor, options);
+    const lower = (input: SFCDescriptor) =>
+      compileScript(setup.lang === "ts" ? setupDescriptor(input) : input, options);
+    const compiled = lower(descriptor);
     const original = ts.createSourceFile(
       "compiled.ts",
       compiled.content,
@@ -299,7 +300,7 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
         applyEdits(descriptor.source, edits),
         descriptor.filename,
       );
-      lowered = compileScript(protectedDescriptor, options).content;
+      lowered = lower(protectedDescriptor).content;
     }
     let content = setup.lang === "ts" ? transpileScript(lowered) : lowered;
     if (setup.lang !== "ts") parse(content, { ecmaVersion: "latest", sourceType: "module" });

@@ -145,11 +145,11 @@ describe("TS SFC — live behavior against real DOM", () => {
   });
 });
 
-test("lowered TS retains a template-used import and elides a value-syntax type import", () => {
+test.each(["<template>", '<template lang="html">'])("%s retains a template-used import and elides a value-syntax type import", (openingTag) => {
   const code = compileSFC(`<script setup lang="ts">
 import { ComponentModule, ref } from "decagrammaton";
 const x: ComponentModule | null = null;
-</script><template>{{ ref(x).value }}</template>`);
+</script>${openingTag}{{ ref(x).value }}</template>`);
   expect(code).toContain('import { ref } from "decagrammaton"');
   expect(code).not.toContain("ComponentModule");
 });
