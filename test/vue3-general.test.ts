@@ -1,6 +1,6 @@
 import { test, expect, describe } from "bun:test";
-import { mountTemplate } from "./support.ts";
-import { signal } from "../src/reactivity.ts";
+import { compileRender, mountTemplate } from "./support.ts";
+import { ref, signal } from "../src/reactivity.ts";
 
 // ── Vue 3 Standard Template Usages (E2E) ─────────────────────────────────────
 //
@@ -530,4 +530,62 @@ describe("Vue 3 template usages", () => {
 
     expect(app.textContent).toBe("X, Y");
   });
+});
+
+test("method handlers preserve the receiver, including an optional receiver", () => {
+  const obj = { calls: 0, inc() { this.calls++; } };
+  const maybe = signal<typeof obj | null>(null);
+  const { app } = mountTemplate('<button @click="obj.inc"/><button @click="maybe?.inc"/>', { obj, maybe });
+  const [direct, optional] = app.querySelectorAll("button");
+  direct.click();
+  optional.click();
+  expect(obj.calls).toBe(1);
+  maybe.value = obj;
+  optional.click();
+  expect(obj.calls).toBe(2);
+});
+
+test("ref, optional prop, and reused row listeners read their latest handler", () => {
+  const calls: string[] = [];
+  const log = (label: string) => () => { calls.push(label); };
+  const handler = ref(log("old"));
+  const optional = signal<(() => void) | undefined>();
+  const items = signal([log("row1")]);
+  const Child = { props: ["callback"], setup: () => ({}), render: compileRender('<button @click="callback"/>') };
+  const { app } = mountTemplate(
+    '<button @click="handler"/><Child :callback="optional"/><button v-for="item in items" @click="item"/>',
+    { handler, optional, items, Child },
+  );
+  const buttons = app.querySelectorAll("button");
+  for (const button of buttons) button.click();
+  handler.value = log("new");
+  optional.value = log("prop");
+  items.value = [log("row2")];
+  for (const button of buttons) button.click();
+  expect(calls).toEqual(["old", "row1", "new", "prop", "row2"]);
+});
+
+test("Vue-condensed whitespace survives between inline children", () => {
+  const { app } = mountTemplate(`<p>{{ first }} {{ last }}</p>
+    <p><span>Hello</span> <span>World</span></p>
+    <p><b>Hello</b>
+      <b>World</b></p>
+    <p><b v-if="true">Hello</b> <b>World</b></p>`, { first: "John", last: "Doe" });
+  expect([...app.querySelectorAll("p")].map(p => p.textContent)).toEqual([
+    "John Doe", "Hello World", "HelloWorld", "Hello World",
+  ]);
+});
+
+test("nullish numeric bindings skip Ark setters and resume on the next number", () => {
+  const size = signal<number | null>();
+  const { app } = mountTemplate('<textarea :rows="size" :tabindex="size"/><meter :low="size"/>', { size });
+  const area = app.querySelector("textarea")!, meter = app.querySelector("meter")!;
+  const attrs = () => [area.getAttribute("rows"), area.getAttribute("tabindex"), meter.getAttribute("low")];
+  expect(attrs()).toEqual([null, null, null]);
+  size.value = 3;
+  expect(attrs()).toEqual(["3", "3", "3"]);
+  size.value = null;
+  expect(attrs()).toEqual(["3", "3", "3"]);
+  size.value = 2;
+  expect(attrs()).toEqual(["2", "2", "2"]);
 });

@@ -37,6 +37,7 @@ describe("reactivity re-export surface (slice 1)", () => {
     expect(doubled.value).toBe(4);
     s.value = 5;
     expect(doubled.value).toBe(10);
+    expect(() => Reflect.set(doubled, "value", 12)).toThrow(/readonly computed/);
   });
 
   test("renderEffect flushes SYNCHRONOUSLY (the recurring gotcha)", () => {
@@ -115,4 +116,30 @@ describe("counter e2e (slice 2)", () => {
     count.value = 5; // effect is torn down — the node must NOT change
     expect(text.textContent).toBe("0");
   });
+});
+
+test("ref is a sigrea signal with an untracked peek and deeply reactive replacements", () => {
+  const box = reactivity.ref({ n: 1 });
+  expect(reactivity.isSignal(box)).toBe(true);
+  expect(reactivity.isReactive(box)).toBe(false);
+  expect(Object.keys(box)).not.toContain("__v_isSignal");
+  const scope = createScope();
+  const values: number[] = [];
+  const peeked: number[] = [];
+  scope.run(() => {
+    renderEffect(() => values.push(box.value.n));
+    renderEffect(() => peeked.push(box.peek().n));
+  });
+  box.value = { n: 2 };
+  box.value.n++;
+  expect(values).toEqual([1, 2, 3]);
+  expect(peeked).toEqual([1]);
+  expect(box.peek()).toBe(reactivity.toValue(box));
+  const count = reactivity.ref<number>();
+  expect(count.value).toBeUndefined();
+  const changes: (number | undefined)[] = [];
+  scope.run(() => reactivity.watch(count, n => { changes.push(n); }, { flush: "sync" }));
+  count.value = 4;
+  expect(changes).toEqual([4]);
+  scope.dispose();
 });

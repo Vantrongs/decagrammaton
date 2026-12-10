@@ -55,6 +55,8 @@ export function createFor(
         return Reflect.get(target, key);
       },
       set(target, key: string, value) {
+        if (key === config.aliases.index)
+          throw new Error("The third v-for alias is read-only.");
         if (fields?.has(key))
           throw new Error("Destructured v-for aliases are read-only.");
         if (key === alias) item.value = value;
@@ -104,15 +106,16 @@ export function createFor(
             if (row) {
               row.item.value = items[i];
               if (row.index) row.index.value = i;
-              if (isScopeDisposed(scope)) return;
             } else {
               row = create(items[i], i, rows.size + added.length);
               added.push(row);
             }
+            if (isScopeDisposed(scope)) return;
             next.set(key, row);
           }
           for (const [key, row] of rows)
             if (!next.has(key)) row.block.dispose();
+          if (isScopeDisposed(scope)) return;
           let before = anchor.first();
           let earliest = Infinity;
           for (let i = keys.length - 1; i >= 0; i--) {

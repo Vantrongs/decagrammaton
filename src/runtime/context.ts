@@ -22,7 +22,7 @@ export function createContext(
   });
 }
 type Option = { default?: unknown; type?: unknown; skipFactory?: boolean };
-export type PropsOptions = Record<string, Option | Function | null> | string[];
+export type PropsOptions = Record<string, Option | Function | (Function | null)[] | null> | string[];
 export const defineComponent = <T>(component: T) => component;
 export function mergeDefaults(
   options: PropsOptions,
@@ -34,7 +34,7 @@ export function mergeDefaults(
   for (const key of Object.keys(result)) {
     if (Object.hasOwn(defaults, key))
       result[key] = {
-        ...(typeof result[key] === "function"
+        ...(typeof result[key] === "function" || Array.isArray(result[key])
           ? { type: result[key] }
           : result[key]),
         default: defaults[key],
@@ -42,6 +42,9 @@ export function mergeDefaults(
       };
   }
   return result;
+}
+function rejectPropWrite(_: object, key: PropertyKey): never {
+  throw new TypeError(`Cannot assign to prop "${String(key)}": props are read-only.`);
 }
 export function createProps(
   getters: Record<string, () => unknown>,
@@ -53,18 +56,19 @@ export function createProps(
     (Array.isArray(options)
       ? options.includes(key)
       : Object.hasOwn(options, key));
-  const props: Record<string, unknown> = new Proxy(getters, {
+  const props: Record<string, unknown> = new Proxy<typeof getters>(getters, {
     get(target, key: string) {
       const value = Object.hasOwn(target, key) ? target[key]() : undefined;
       if (value !== undefined || !Object.hasOwn(options, key)) return value;
       const opt = Array.isArray(options) ? undefined : options[key];
-      if (!opt || typeof opt !== "object" || !Object.hasOwn(opt, "default"))
+      if (!opt || typeof opt !== "object" || Array.isArray(opt) || !Object.hasOwn(opt, "default"))
         return undefined;
       if (!cache.has(key))
         cache.set(
           key,
           typeof opt.default === "function" &&
             opt.type !== Function &&
+            !(Array.isArray(opt.type) && opt.type.includes(Function)) &&
             !opt.skipFactory
             ? opt.default(props)
             : opt.default,
@@ -88,11 +92,9 @@ export function createProps(
         (declared(key) ? { configurable: true, enumerable: true } : undefined)
       );
     },
-    set(_, key) {
-      throw new Error(
-        `Cannot assign to prop "${String(key)}": props are read-only.`,
-      );
-    },
+    set: rejectPropWrite,
+    deleteProperty: rejectPropWrite,
+    defineProperty: rejectPropWrite,
   });
   return props;
 }

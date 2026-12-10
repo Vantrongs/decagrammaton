@@ -5,7 +5,7 @@ import {
 } from "@vue/compiler-sfc";
 import { DecaCompileError } from "./errors.ts";
 import { parseSFC } from "./parse.ts";
-import { parse, tokTypes } from "acorn";
+import { parse } from "acorn";
 import ts from "typescript";
 export function transpileScript(script: string): string {
   const result = ts.transpileModule(script, {
@@ -13,7 +13,7 @@ export function transpileScript(script: string): string {
     compilerOptions: {
       target: ts.ScriptTarget.ESNext,
       module: ts.ModuleKind.ESNext,
-      verbatimModuleSyntax: true,
+      verbatimModuleSyntax: false,
     },
   });
   if (result.diagnostics?.length)
@@ -122,7 +122,10 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
       bindings: {} as BindingMetadata,
     };
   try {
-    const setup = descriptor.scriptSetup;
+    // Vue otherwise exposes every import in the setup result of a script-only SFC.
+    if (!descriptor.template && descriptor.scriptSetup.lang === "ts")
+      descriptor = parseSFC(descriptor.source + "\n<template/>", descriptor.filename);
+    const setup = descriptor.scriptSetup!;
     if ("lang" in setup.attrs && typeof setup.attrs.lang !== "string")
       throw new DecaCompileError("Missing <script setup> language.");
     if (setup.lang !== undefined && setup.lang !== "js" && setup.lang !== "ts")
@@ -130,21 +133,12 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
         `Unsupported <script setup> language: ${setup.lang}`,
       );
     const reserved = new Set<string>();
-    const authored = parse(
-      setup.lang === "ts" ? transpileScript(setup.content) : setup.content,
-      {
-        ecmaVersion: "latest",
-        sourceType: "module",
-        onToken(token) {
-          if (
-            token.type === tokTypes.name &&
-            "value" in token &&
-            typeof token.value === "string"
-          )
-            reserved.add(token.value);
-        },
-      },
-    );
+    const authored = ts.createSourceFile("setup.ts", setup.content, ts.ScriptTarget.Latest);
+    function reserve(node: ts.Node) {
+      if (ts.isIdentifier(node)) reserved.add(node.text);
+      ts.forEachChild(node, reserve);
+    }
+    reserve(authored);
     if (reserved.has("defineEmits")) {
       withSetupProgram(setup.content, (_, program, ast) => {
         const checker = program.getTypeChecker();
@@ -177,10 +171,10 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
     // first authored statement also imports from decagrammaton/runtime.
     let helperModule = "decagrammaton:generated";
     while (
-      authored.body.some(
+      authored.statements.some(
         (stmt) =>
-          stmt.type === "ImportDeclaration" &&
-          stmt.source.value === helperModule,
+          ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) &&
+          stmt.moduleSpecifier.text === helperModule,
       )
     )
       helperModule += "_";
@@ -248,7 +242,8 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
       );
       lowered = compileScript(protectedDescriptor, options).content;
     }
-    let content = transpileScript(lowered);
+    let content = setup.lang === "ts" ? transpileScript(lowered) : lowered;
+    if (setup.lang !== "ts") parse(content, { ecmaVersion: "latest", sourceType: "module" });
     if (privateNames.size) {
       // Rename the now-unambiguous generated imports by symbol, then restore
       // the authored names (including the setup result's shorthand keys).

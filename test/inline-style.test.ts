@@ -71,3 +71,11 @@ describe("inline style — DOM end-to-end", () => {
     expect(div.style.getPropertyValue("behavior")).toBe("");
   });
 });
+
+test("CSS comments cannot split a declaration or swallow the next property", () => {
+  const css = "/* quote: ' ; ( */ color /*x*/: /* ; */ red; background-color: blue /* tail";
+  const { app } = mountTemplate('<p :style="css"/>', { css });
+  const { style } = app.querySelector("p")!;
+  expect(style.color).toBe("red");
+  expect(style.backgroundColor).toBe("blue");
+});

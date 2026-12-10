@@ -114,15 +114,15 @@ test("sibling mounts share a sheet until its last owner disposes", () => {
   expect(failure).toMatchObject({ code: "POLICY_DENIED" });
 });
 
-test("the live outlet owns a slot component with the author's provide lineage", () => {
+test("the live slot outlet owns the component and shadows inherited provides", () => {
   let unmounts = 0;
   const shown = signal(true);
   const Leaf = {
     setup() {
       onUnmounted(() => unmounts++);
-      return { label: inject("label") };
+      return { label: inject("label"), inherited: inject("inherited") };
     },
-    render: compileRender("<b>{{label}}</b>"),
+    render: compileRender("<b>{{label}}:{{inherited}}</b>"),
   };
   const Child = {
     setup() {
@@ -134,17 +134,18 @@ test("the live outlet owns a slot component with the author's provide lineage", 
   const Parent = {
     setup() {
       provide("label", "author");
+      provide("inherited", "from author");
       return { Leaf, Child };
     },
     render: compileRender("<Child><Leaf/></Child>"),
   };
   const { gui, app } = freshApp();
   const stop = createApp(Parent).mount(gui);
-  expect(app.textContent).toBe("author");
+  expect(app.textContent).toBe("child:from author");
   shown.value = false;
   expect([unmounts, app.textContent]).toEqual([1, ""]);
   shown.value = true;
-  expect(app.textContent).toBe("author");
+  expect(app.textContent).toBe("child:from author");
   stop();
   stop();
   expect(unmounts).toBe(2);

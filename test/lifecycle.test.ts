@@ -1,5 +1,6 @@
 import { test, expect, describe } from "bun:test";
 import { compileRender, freshApp } from "./support.ts";
+import { provide, inject } from "../src/runtime/instance.ts";
 import { signal } from "../src/reactivity.ts";
 import { createApp, type ComponentModule } from "../src/runtime/component.ts";
 import { onMounted, onUnmounted } from "../src/runtime/lifecycle.ts";
@@ -143,4 +144,55 @@ describe("onMounted / onUnmounted", () => {
   test("onUnmounted throws if called outside setup()", () => {
     expect(() => onUnmounted(() => {})).toThrow(/only be called synchronously during setup/);
   });
+});
+
+test("mounted hooks finish children in sibling and registration order", () => {
+  const calls: string[] = [];
+  function hooks(name: string) {
+    onMounted(() => calls.push(name + "1"));
+    onMounted(() => calls.push(name + "2"));
+  }
+  const A = makeModule("<b/>", () => { hooks("A"); return {}; });
+  const B = makeModule("<i/>", () => { onMounted(() => calls.push("B1")); return {}; });
+  const Root = makeModule("<A/><B/>", () => { hooks("Root"); return { A, B }; });
+  createApp(Root).mount(freshApp().gui)();
+  expect(calls).toEqual(["A1", "A2", "B1", "Root1", "Root2"]);
+});
+
+test("mounted hooks cannot provide or inject", () => {
+  const Root = makeModule("<b/>", () => {
+    onMounted(() => {
+      expect(() => provide("late", 1)).toThrow(/provide.*inside setup/);
+      expect(() => inject("late")).toThrow(/inject.*inside setup/);
+    });
+    return {};
+  });
+  const { gui } = freshApp();
+  const Host = makeModule("<i/>", () => {
+    provide("late", "outer");
+    createApp(Root).mount(gui)();
+    return {};
+  });
+  createApp(Host).mount(gui)();
+});
+
+test("v-if unmounts and removes the old branch before setting up the replacement", () => {
+  const shown = signal(true);
+  const calls: string[] = [];
+  const { gui, app } = freshApp();
+  const Old = makeModule('<b id="shared"/>', () => {
+    onUnmounted(() => calls.push("old unmounted"));
+    return {};
+  });
+  const Next = makeModule('<i id="shared"/>', () => {
+    calls.push("new setup");
+    expect(app.querySelector("#shared")).toBeNull();
+    return {};
+  });
+  const Root = makeModule('<Old v-if="shown"/><Next v-else/>', () => ({ shown, Old, Next }));
+  const dispose = createApp(Root).mount(gui);
+  shown.value = false;
+  expect(calls).toEqual(["old unmounted", "new setup"]);
+  expect(app.querySelectorAll("#shared")).toHaveLength(1);
+  dispose();
 });

@@ -29,10 +29,8 @@ export function mountStyle(gui: SafeDocument, css: string, id: object) {
 }
 
 function declarations(source: string, add: (key: string, value: string) => void) {
-  let start = 0,
-    colon = -1,
-    depth = 0,
-    quote = "";
+  let start = 0, depth = 0, quote = "", part = "";
+  let property: string | undefined;
   for (let i = 0; i <= source.length; i++) {
     const c = source[i];
     if (c === "\\") {
@@ -43,14 +41,23 @@ function declarations(source: string, add: (key: string, value: string) => void)
       if (c === quote) quote = "";
       continue;
     }
-    if (c === "'" || c === '"') quote = c;
+    if (c === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      part += source.slice(start, i) + " ";
+      start = end < 0 ? source.length : end + 2;
+      i = start - 1;
+    } else if (c === "'" || c === '"') quote = c;
     else if (c === "(") depth++;
     else if (c === ")") depth--;
-    else if (!depth && c === ":" && colon < 0) colon = i;
-    else if (!depth && (c === ";" || c === undefined)) {
-      if (colon >= start) add(source.slice(start, colon).trim(), source.slice(colon + 1, i).trim());
+    else if (!depth && c === ":" && property === undefined) {
+      property = (part + source.slice(start, i)).trim();
+      part = "";
       start = i + 1;
-      colon = -1;
+    } else if (!depth && (c === ";" || c === undefined)) {
+      if (property !== undefined) add(property, (part + source.slice(start, i)).trim());
+      property = undefined;
+      part = "";
+      start = i + 1;
     }
   }
 }

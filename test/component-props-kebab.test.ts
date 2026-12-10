@@ -50,3 +50,9 @@ test("dynamic kebab prop stays reactive under its camelCase name", () => {
   label.value = "second"; // parent signal -> camelised prop getter -> child re-renders
   expect(app.querySelector("p")?.textContent).toBe("second");
 });
+
+test("a bare component prop is boolean and an explicit attribute stays a string", () => {
+  const { app } = mountWithChild('<Child disabled literal="true"/>',
+    '<p>{{ disabled === true }} {{ literal === "true" }}</p>', {});
+  expect(app.textContent).toBe("true true");
+});

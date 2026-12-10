@@ -7,8 +7,6 @@ import { DecaCompileError } from "../src/compiler/errors.ts";
 // rewriteExpression prefixes every FREE identifier with `_ctx.` so template
 // expressions resolve against the component context, while leaving member keys,
 // object-literal keys, function-local params, and allowed globals alone.
-// rewriteHandler adds Vue's two handler shapes: a reference passes through, an
-// inline statement is wrapped into `$event => (...)`.
 //
 // These are pure string->string, so they are unit-tested directly. The fixtures
 // are mined from Counter.vue's deliberately-nasty template expressions (the
@@ -88,9 +86,11 @@ describe("rewriteExpression — fail-loud rejections (slice 3.5)", () => {
 });
 
 describe("rewriteHandler — the two Vue handler shapes (slice 3.5)", () => {
-  test("a method reference passes through prefixed (it IS the handler)", () => {
-    expect(rewriteHandler("inc")).toBe("_ctx.inc");
-    expect(rewriteHandler("obj.method")).toBe("_ctx.obj.method");
+  test("method references resolve on dispatch and optional calls run once", () => {
+    expect(rewriteHandler("inc")).toBe("$event => { const handler = _ctx.inc; handler?.($event); }");
+    expect(rewriteHandler("obj.method")).toBe("$event => (_ctx.obj.method)?.($event)");
+    expect(rewriteHandler("obj?.method")).toBe("$event => (_ctx.obj?.method)?.($event)");
+    expect(rewriteHandler("obj?.method()")).toBe("$event => (_ctx.obj?.method())");
   });
 
   test("an arrow reference passes through prefixed, NOT wrapped", () => {

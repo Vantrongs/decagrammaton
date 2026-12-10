@@ -78,7 +78,7 @@ export function place(
   let previous: TreeOperations | undefined;
   resources.get(getCurrentScope()!)!.addCleanup(() => {
     node.dispose();
-    if (previous) releaseSelectOwner(node, previous);
+    if (previous) releaseSelectOwner(node);
   });
   function move(target: TreeOperations, anchor?: Node) {
     if (anchor) target.insertBefore(node, anchor);

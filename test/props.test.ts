@@ -1,6 +1,6 @@
 import { test, expect, describe } from "bun:test";
 import { signal, createScope, runWithScope } from "../src/reactivity.ts";
-import { createProps, createContext, renderEffect } from "../src/runtime/index.ts";
+import { createProps, createContext, mergeDefaults, renderEffect } from "../src/runtime/index.ts";
 
 // ── Slice 6: props ───────────────────────────────────────────────────────────
 //
@@ -102,4 +102,21 @@ describe("createContext — setup state over props fall-through (slice 6)", () =
     const ctx = createContext({ count: signal(1) });
     expect(ctx.anything).toBeUndefined();
   });
+});
+
+test("function defaults stay callable in single and union prop declarations", () => {
+  const callback = () => "called";
+  const union = [Function, null];
+  const merged = mergeDefaults({ action: union }, { action: callback });
+  expect(merged.action).toMatchObject({ type: union, default: callback });
+  const props = createProps({}, { ...merged, single: { type: Function, default: callback } });
+  expect(props.action).toBe(callback);
+  expect(props.single).toBe(callback);
+});
+
+test("deleting or redefining a prop preserves its getter", () => {
+  const props = createProps({ a: () => 1 });
+  expect(() => { delete props.a; }).toThrow(/read-only/);
+  expect(() => Object.defineProperty(props, "a", { value: () => 2 })).toThrow(/read-only/);
+  expect(props.a).toBe(1);
 });

@@ -289,11 +289,6 @@ export function forValueLocals(binding: ForValueBinding): Array<string> {
   return binding.kind === "identifier" ? [binding.name] : binding.entries.map((e) => e.local);
 }
 
-// Rewrite an `@event` handler, matching Vue's two handler shapes:
-//   - a method/function reference (`inc`, `obj.method`, `() => count++`) is
-//     passed through prefixed — it IS the handler.
-//   - an inline statement (`count++`, `show = !show`, `inc()`) is wrapped into
-//     `$event => (...)` so it runs on every event, with `$event` in scope.
 function ungroup(node: AcornNode): AcornNode {
   while (node.type === "ParenthesizedExpression") node = (node as AnyNode & { expression: AcornNode }).expression;
   return node;
@@ -305,14 +300,16 @@ export function rewriteHandler(expression: string, aliases?: Aliases, contextNam
   }
 
   const ast = parseExpression(trimmed);
-  const type = ungroup(ast).type;
-  if (
-    type === "Identifier" ||
-    type === "MemberExpression" ||
-    type === "ArrowFunctionExpression" ||
-    type === "FunctionExpression"
-  ) {
+  const node = ungroup(ast) as AnyNode;
+  if (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression")
     return prefix(trimmed, new Set(), ast, aliases, contextNames);
+
+  if (node.type === "Identifier" || node.type === "MemberExpression" ||
+      (node.type === "ChainExpression" && node.expression.type === "MemberExpression")) {
+    const method = prefix(trimmed, new Set(), ast, aliases, contextNames);
+    if (node.type === "Identifier")
+      return `$event => { const handler = ${method}; handler?.($event); }`;
+    return `$event => (${method})?.($event)`;
   }
 
   const inner = prefix(trimmed, new Set(["$event"]), ast, aliases, contextNames);

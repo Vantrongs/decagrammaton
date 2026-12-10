@@ -129,7 +129,12 @@ function genAttributes(node: IRElement, name: string, ctx: Ctx) {
     else if (entry.kind === "string") arg = `${ctx.use("attributeString")}(${expr})`;
     else if (entry.kind === "boolean")
       arg = key === "spellcheck" ? `${ctx.use("spellcheck")}(${expr})` : `${ctx.use("attributeBoolean")}(${expr})`;
-    else arg = `${ctx.use("attributeNumber")}(${expr})`;
+    else {
+      ctx.lines.push(
+        `${ctx.use("renderEffect")}(() => { const value = ${expr}; if (value != null) ${name}.${entry.method}(${ctx.use("attributeNumber")}(value)); });`,
+      );
+      continue;
+    }
     const call = `${name}.${entry.method}(${entry.key ? JSON.stringify(entry.key) + ", " : ""}${arg})`;
     ctx.lines.push(
       attr.dynamic
@@ -196,7 +201,9 @@ function genModel(model: IRModel, target: string, ctx: Ctx): void {
   }
 
   if (model.kind === "select") ctx.lines.push(`${ctx.use("bindSelect")}(${target}, () => ${lvalue});`);
-  else ctx.lines.push(`${ctx.use("renderEffect")}(() => ${target}.setValue(${ctx.use("attributeString")}(${lvalue})));`);
+  else ctx.lines.push(
+    `${ctx.use("renderEffect")}(() => { const next = ${ctx.use("attributeString")}(${lvalue}); if (${target}.getValue() !== next) ${target}.setValue(next); });`,
+  );
 
   let readback = `${target}.getValue()`;
   if (model.trim) readback = `${readback}.trim()`;

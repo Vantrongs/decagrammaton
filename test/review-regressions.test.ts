@@ -57,7 +57,7 @@ async function checkPropsInvalidation(transitive: boolean) {
   const file = resolve(dir, transitive ? "base.ts" : "props.ts");
   const id = resolve(dir, "Card.vue") + "?v=1";
   const source =
-    '<script setup lang="ts">import type { Props } from "./props";defineProps<Props>()</script><template/>';
+    '<script setup lang="ts">import { Props } from "./props";defineProps<Props>()</script><template/>';
   const { transform, handleHotUpdate, watchChange } = malkuth();
   if (
     typeof transform !== "function" ||
@@ -83,9 +83,9 @@ async function checkPropsInvalidation(transitive: boolean) {
       writeFileSync(resolve(dir, "props.ts"), 'import type { Base } from "./base"; export interface Props extends Base {}');
     const name = transitive ? "Base" : "Props";
     writeFileSync(file, `export interface ${name} { first: number }`);
-    expect(await compile()).toMatchObject({
-      code: expect.stringContaining("first:"),
-    });
+    const first = await compile() as { code: string };
+    expect(first.code).toContain("first:");
+    expect(first.code).not.toContain('from "./props"');
     expect(watched.has(file)).toBe(true);
     writeFileSync(file, `export interface ${name} { second: boolean }`);
     const affected = await handleHotUpdate.call(
@@ -640,4 +640,26 @@ test("TypeScript wrappers preserve defineEmits macro and local resolution", () =
     runtime.createApp(Card).mount(gui);
     expect(app.textContent).toBe("42");
   }
+});
+
+test("moving an optgroup from an unbound select keeps its options reactive", () => {
+  const { app, gui } = freshApp();
+  const plain = gui.createSelect(), bound = gui.createSelect();
+  const option = gui.createOption();
+  const block = runtime.mountFragment(() => {
+    runtime.place(plain, gui);
+    runtime.place(bound, gui);
+    runtime.prepareSelect(bound);
+    const group = gui.createOptgroup();
+    const moved = runtime.place(group, plain);
+    option.setValue("other");
+    runtime.place(option, group);
+    runtime.bindSelect(bound, () => "chosen");
+    return moved;
+  });
+  block.move(bound);
+  option.setValue("chosen");
+  runtime.optionsChanged(option);
+  expect(app.querySelectorAll("select")[1].value).toBe("chosen");
+  block.dispose();
 });

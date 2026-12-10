@@ -1,3 +1,4 @@
+import { onUnmounted } from "../src/runtime/lifecycle.ts";
 import { createApp } from "../src/runtime/component.ts";
 import { test, expect } from "bun:test";
 import { freshApp, compileRender } from "./support.ts";
@@ -102,3 +103,25 @@ test("keyed variant survives the same shrink/grow cycle", () => {
   type("");
   expect(names()).toHaveLength(4);
 });
+
+for (const phase of ["setup", "unmount"]) {
+  test("keyed row " + phase + " can dispose a list during reconciliation", () => {
+    const rows = signal([1, 2, 3]);
+    const { gui, app } = freshApp();
+    let dispose: () => void;
+    const Row = {
+      setup(props: Record<string, unknown>) {
+        if (phase === "setup" && props.id === 4) dispose();
+        if (phase === "unmount" && props.id === 2) onUnmounted(() => dispose());
+        return {};
+      },
+      render: compileRender("<b>{{id}}</b>"),
+    };
+    dispose = createApp({
+      setup: () => ({ rows, Row }),
+      render: compileRender('<Row v-for="id in rows" :key="id" :id="id"/>'),
+    }).mount(gui);
+    rows.value = [3, 1, 4];
+    expect(app.childNodes.length).toBe(0);
+  });
+}
