@@ -104,14 +104,30 @@ describe("createContext — setup state over props fall-through (slice 6)", () =
   });
 });
 
-test("function defaults stay callable in single and union prop declarations", () => {
-  const callback = () => "called";
-  const union = [Function, null];
+test("union prop defaults run as factories unless explicitly skipped", () => {
+  const callback = () => "fallback";
+  const union = [String, Function];
   const merged = mergeDefaults({ action: union }, { action: callback });
   expect(merged.action).toMatchObject({ type: union, default: callback });
-  const props = createProps({}, { ...merged, single: { type: Function, default: callback } });
-  expect(props.action).toBe(callback);
+  const props = createProps({}, {
+    ...merged,
+    single: { type: Function, default: callback },
+    skipped: { type: [Function, String], default: callback, skipFactory: true },
+  });
+  expect(props.action).toBe("fallback");
   expect(props.single).toBe(callback);
+  expect(props.skipped).toBe(callback);
+});
+
+test("Boolean props distinguish absence, explicit undefined, and defaults", () => {
+  const props = createProps({ supplied: () => undefined }, {
+    missing: Boolean, supplied: Boolean, withDefault: { type: Boolean, default: undefined },
+    emptyDefault: { type: Boolean, default: "" },
+  });
+  expect(props.missing).toBe(false);
+  expect(props.supplied).toBeUndefined();
+  expect(props.withDefault).toBeUndefined();
+  expect(props.emptyDefault).toBe(true);
 });
 
 test("deleting or redefining a prop preserves its getter", () => {

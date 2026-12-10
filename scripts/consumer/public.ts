@@ -1,4 +1,4 @@
-import { computed, createApp, ref, toValue, watch, type ComponentModule, type Signal } from "decagrammaton";
+import { computed, createApp, readonly, ref, toValue, watch, type ComponentModule, type Signal } from "decagrammaton";
 import { compile } from "decagrammaton/compiler";
 import { malkuth } from "decagrammaton/vite";
 import { type Block } from "decagrammaton/runtime";
@@ -20,6 +20,14 @@ export function checkRefs() {
   const doubled = computed(() => count.value * 2);
   // @ts-expect-error Getter-only computed values are readonly.
   doubled.value = 2;
-  computed({ get: () => count.value, set: (n) => { count.value = n; } }).value = 2;
+  const sameComputed: typeof doubled = ref(doubled);
+  // @ts-expect-error Passing a readonly computed through ref preserves its setter restriction.
+  sameComputed.value = 2;
+  const view = readonly(count);
+  const sameView: typeof view = ref(view);
+  // @ts-expect-error The readonly signal stays readonly through ref.
+  sameView.value = 2;
+  const writable = computed({ get: () => count.value, set: (n) => { count.value = n; } });
+  ref(writable).value = 2;
   return { value, optional };
 }

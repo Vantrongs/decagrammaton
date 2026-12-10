@@ -1,6 +1,6 @@
 import type { SafeDocument, TreeOperations } from "ark-of-atrahasis";
 import { getCurrentScope } from "../reactivity.ts";
-import { isScopeDisposed } from "./lifecycle.ts";
+import { isRenderDisposed } from "./lifecycle.ts";
 import { createContext, createProps, type PropsOptions } from "./context.ts";
 import {
   createInstance,
@@ -75,7 +75,7 @@ export function createComponent(
       runWithInstance(instance, () => {
         const props = createProps(getters, module.props);
         const ctx = createContext(module.setup(props, { expose() {} }), props);
-        if (isScopeDisposed(getCurrentScope())) return group([]);
+        if (isRenderDisposed()) return group([]);
         return module.render(ctx, gui, parent, before, slots, props);
       }),
     detached ? null : parentScope,

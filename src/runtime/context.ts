@@ -58,22 +58,33 @@ export function createProps(
       : Object.hasOwn(options, key));
   const props: Record<string, unknown> = new Proxy<typeof getters>(getters, {
     get(target, key: string) {
-      const value = Object.hasOwn(target, key) ? target[key]() : undefined;
-      if (value !== undefined || !Object.hasOwn(options, key)) return value;
-      const opt = Array.isArray(options) ? undefined : options[key];
-      if (!opt || typeof opt !== "object" || Array.isArray(opt) || !Object.hasOwn(opt, "default"))
-        return undefined;
-      if (!cache.has(key))
-        cache.set(
-          key,
-          typeof opt.default === "function" &&
-            opt.type !== Function &&
-            !(Array.isArray(opt.type) && opt.type.includes(Function)) &&
-            !opt.skipFactory
-            ? opt.default(props)
-            : opt.default,
-        );
-      return cache.get(key);
+      const present = Object.hasOwn(target, key);
+      let value = present ? target[key]() : undefined;
+      if (value !== undefined && typeof value !== "string") return value;
+      if (Array.isArray(options) || !Object.hasOwn(options, key)) return value;
+      const declaration = options[key];
+      const opt = declaration && typeof declaration === "object" && !Array.isArray(declaration)
+        ? declaration : undefined;
+      const type = opt ? opt.type : declaration;
+      const hasDefault = opt && Object.hasOwn(opt, "default");
+      if (value === undefined && hasDefault) {
+        const fallback = opt.default;
+        if (typeof fallback === "function" && type !== Function && !opt.skipFactory) {
+          if (!cache.has(key)) cache.set(key, fallback(props));
+          value = cache.get(key);
+        } else value = fallback;
+      }
+      let castEmpty = true;
+      if (Array.isArray(type)) {
+        const booleanIndex = type.indexOf(Boolean);
+        if (booleanIndex < 0) return value;
+        const stringIndex = type.indexOf(String);
+        castEmpty = stringIndex < 0 || booleanIndex < stringIndex;
+      } else if (type !== Boolean) return value;
+      if (!present && !hasDefault) return false;
+      if (castEmpty && typeof value === "string" &&
+          (value === "" || value === key.replace(/\B([A-Z])/g, "-$1").toLowerCase())) return true;
+      return value;
     },
     has(target, key) {
       return Object.hasOwn(target, key) || declared(key);

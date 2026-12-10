@@ -3,6 +3,9 @@ import {
   type BindingMetadata,
   type SFCDescriptor,
 } from "@vue/compiler-sfc";
+import { ElementTypes, NodeTypes, walkIdentifiers, type ExpressionNode, type TemplateChildNode } from "@vue/compiler-core";
+import { camelize, capitalize } from "@vue/shared";
+import { forValueLocals, parseForValueAlias } from "./template/expression.ts";
 import { DecaCompileError } from "./errors.ts";
 import { parseSFC } from "./parse.ts";
 import { parse } from "acorn";
@@ -108,6 +111,61 @@ function protectBindings(source: string, names: Map<string, string>) {
   });
 }
 
+// compileScript uses the template to retain runtime imports and to recognise
+// direct v-model targets. Its import scan does not give v-for aliases a scope.
+function setupDescriptor(descriptor: SFCDescriptor): SFCDescriptor {
+  const template = descriptor.template;
+  if (!template) return parseSFC(descriptor.source + "\n<template/>", descriptor.filename);
+  if (!template.ast || !template.content.includes("v-for")) return descriptor;
+
+  const names = new Set<string>();
+  const models = new Set<string>();
+  function collect(exp: ExpressionNode | undefined, locals: Set<string>) {
+    if (exp?.type !== NodeTypes.SIMPLE_EXPRESSION || exp.isStatic) return;
+    if (exp.ast) {
+      walkIdentifiers(exp.ast, ({ name }) => {
+        if (!locals.has(name)) names.add(name);
+      });
+    } else if (exp.ast === null && !locals.has(exp.content)) names.add(exp.content);
+  }
+  function visit(node: TemplateChildNode, locals: Set<string>) {
+    if (node.type === NodeTypes.INTERPOLATION) collect(node.content, locals);
+    if (node.type !== NodeTypes.ELEMENT) return;
+    const loop = node.props.find(p => p.type === NodeTypes.DIRECTIVE && p.name === "for");
+    if (loop?.type === NodeTypes.DIRECTIVE && loop.forParseResult) {
+      const { source, value, key, index } = loop.forParseResult;
+      collect(source, locals);
+      locals = new Set(locals);
+      if (value?.type === NodeTypes.SIMPLE_EXPRESSION)
+        for (const name of forValueLocals(parseForValueAlias(value.content))) locals.add(name);
+      for (const alias of [key, index])
+        if (alias?.type === NodeTypes.SIMPLE_EXPRESSION) locals.add(alias.content);
+    }
+    if (node.tagType === ElementTypes.COMPONENT) {
+      const tag = camelize(node.tag.split(".")[0]);
+      for (const name of [tag, capitalize(tag)]) {
+        if (locals.has(name)) break;
+        names.add(name);
+      }
+    }
+    for (const prop of node.props) {
+      if (prop.type !== NodeTypes.DIRECTIVE || prop === loop) continue;
+      collect(prop.arg, locals);
+      collect(prop.exp, locals);
+      if (prop.name === "model" && prop.exp?.type === NodeTypes.SIMPLE_EXPRESSION &&
+          prop.exp.ast === null && !locals.has(prop.exp.content)) models.add(prop.exp.content);
+    }
+    for (const child of node.children) visit(child, locals);
+  }
+  const locals = new Set<string>();
+  for (const child of template.ast.children) visit(child, locals);
+  const uses = [...names].map(name => `{{ ${name} }}`).join("") +
+    [...models].map(name => `<input v-model="${name}"/>`).join("");
+  return parseSFC(applyEdits(descriptor.source, [{
+    start: template.loc.start.offset, end: template.loc.end.offset, text: uses,
+  }]), descriptor.filename);
+}
+
 export function compileSetup(descriptor: SFCDescriptor, id: string) {
   if (descriptor.script)
     throw new DecaCompileError(
@@ -122,9 +180,7 @@ export function compileSetup(descriptor: SFCDescriptor, id: string) {
       bindings: {} as BindingMetadata,
     };
   try {
-    // Vue otherwise exposes every import in the setup result of a script-only SFC.
-    if (!descriptor.template && descriptor.scriptSetup.lang === "ts")
-      descriptor = parseSFC(descriptor.source + "\n<template/>", descriptor.filename);
+    if (descriptor.scriptSetup.lang === "ts") descriptor = setupDescriptor(descriptor);
     const setup = descriptor.scriptSetup!;
     if ("lang" in setup.attrs && typeof setup.attrs.lang !== "string")
       throw new DecaCompileError("Missing <script setup> language.");

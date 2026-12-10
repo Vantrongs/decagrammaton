@@ -7,4 +7,4 @@ export * from "./context.ts";
 export * from "./if.ts";
 export * from "./for.ts";
 export { provide, inject, type ComponentInstance } from "./instance.ts";
-export { onMounted, onUnmounted } from "./lifecycle.ts";
+export { isRenderDisposed, onMounted, onUnmounted } from "./lifecycle.ts";

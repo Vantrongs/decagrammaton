@@ -13,6 +13,7 @@ import {
   signal as signalImpl,
   computed as computedImpl,
   readonly as readonlyImpl,
+  readonlyDeepSignal as readonlyDeepSignalImpl,
   toSignal as toSignalImpl,
   deepSignal as deepSignalImpl,
 } from "@sigrea/core";
@@ -89,8 +90,7 @@ export {
 // note above). sigrea's Computed declares a setter for both overloads, so the
 // getter-only overload explicitly redeclares value as readonly.
 //
-// The runtime binding is the untouched sigrea function — only the visible type
-// changes (the `as unknown as …` cast), so `dist/*.js` carries zero Vue imports.
+// The brand is type-only, so the runtime needs no Vue imports.
 type ShallowRefBox<T> = Signal<T> & Ref<T>;
 interface ComputedBox<T> extends Computed<T>, Readonly<Ref<T>> {
   readonly value: T;
@@ -105,10 +105,9 @@ type ComputedFn = {
   <T>(getter: () => T): ComputedBox<T>;
   <T>(options: { get: () => T; set: (value: T) => void }): Computed<T> & Ref<T>;
 };
-type ReadonlyFn = {
-  <T>(source: Signal<T> | Computed<T>): ReadonlyBox<T>;
-  <T extends object>(source: DeepSignal<T>): ReadonlyDeepSignal<T>;
-};
+type ReadonlyValue<T> = T extends ReadonlySignal<infer V>
+  ? ReadonlyBox<ReadonlyValue<V>>
+  : ReadonlyDeepSignal<T>;
 type ToSignalFn = <TSource extends object, TKey extends keyof TSource>(
   source: TSource,
   key: TKey,
@@ -117,7 +116,6 @@ type ToSignalFn = <TSource extends object, TKey extends keyof TSource>(
 export const signal = signalImpl as unknown as SignalFn;
 export { signal as shallowRef }; // Vue 3: signal tracks only root `.value`, like shallowRef.
 export const computed = computedImpl as unknown as ComputedFn;
-export const readonly = readonlyImpl as unknown as ReadonlyFn;
 export const toSignal = toSignalImpl as unknown as ToSignalFn;
 export { toSignal as toRef }; // Vue 3.
 
@@ -147,6 +145,29 @@ export type {
   Cleanup,
 } from "@sigrea/core";
 
+function readonlyValue(value: unknown): unknown {
+  if (isSignal(value)) return readonly(value);
+  return value !== null && typeof value === "object" ? readonlyDeepSignalImpl(value) : value;
+}
+
+class ReadonlyRefView {
+  #source: ReadonlySignal<unknown>;
+
+  constructor(source: ReadonlySignal<unknown>) {
+    this.#source = source;
+  }
+
+  get __v_isSignal() { return true; }
+  get value() { return readonlyValue(this.#source.value); }
+  peek() { return readonlyValue(this.#source.peek()); }
+}
+
+export function readonly<T>(source: ReadonlySignal<T>): ReadonlyBox<ReadonlyValue<T>>;
+export function readonly<T extends object>(source: DeepSignal<T>): ReadonlyDeepSignal<T>;
+export function readonly(source: object): unknown {
+  return isSignal(source) ? new ReadonlyRefView(source) : readonlyImpl(source);
+}
+
 function deepValue<T>(value: T): T {
   return value !== null && typeof value === "object" && !isSignal(value)
     ? deepSignalImpl(value) as T
@@ -167,7 +188,8 @@ class DeepRef<T> implements Signal<T> {
 }
 
 export function ref<T = any>(): Signal<T | undefined> & Ref<T | undefined>;
+export function ref<T extends ReadonlySignal<unknown>>(source: T): T;
 export function ref<T>(source: T): Signal<T> & Ref<T>;
-export function ref<T>(source?: T): Signal<T | undefined> & Ref<T | undefined> {
-  return new DeepRef(source) as unknown as Signal<T | undefined> & Ref<T | undefined>;
+export function ref(source?: unknown): unknown {
+  return isSignal(source) ? source : new DeepRef(source);
 }

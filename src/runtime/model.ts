@@ -57,12 +57,18 @@ export function prepareSelect(select: SafeSelectElement) {
   track(select).model = {};
 }
 
+function isOptionOrGroup(node: object) {
+  return "setLabel" in node && "appendChild" in node;
+}
+
 export function moveSelectOwner(node: object, parent: object, previous?: object) {
-  // Options and optgroups may move into a bound select with their children already mounted.
-  const target = owners.get(parent) ??
-    ("setLabel" in parent && "appendChild" in parent ? track(parent) : undefined);
   const existing = owners.get(node);
-  if (!target && !existing) return;
+  let target = owners.get(parent);
+  if (!target) {
+    // Preserve the chain when a subtree containing options moves between selects.
+    if (!existing && !isOptionOrGroup(node) && !isOptionOrGroup(parent)) return;
+    target = track(parent);
+  }
   const owner = existing ?? track(node);
   const old = parent !== previous ? selection(owner) : undefined;
   owner.parent = target;

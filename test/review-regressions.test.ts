@@ -642,7 +642,7 @@ test("TypeScript wrappers preserve defineEmits macro and local resolution", () =
   }
 });
 
-test("moving an optgroup from an unbound select keeps its options reactive", () => {
+test.each(["optgroup", "div"])("moving an unbound select subtree (%s) keeps its options reactive", (tag) => {
   const { app, gui } = freshApp();
   const plain = gui.createSelect(), bound = gui.createSelect();
   const option = gui.createOption();
@@ -650,7 +650,7 @@ test("moving an optgroup from an unbound select keeps its options reactive", () 
     runtime.place(plain, gui);
     runtime.place(bound, gui);
     runtime.prepareSelect(bound);
-    const group = gui.createOptgroup();
+    const group = tag === "div" ? gui.createDiv() : gui.createOptgroup();
     const moved = runtime.place(group, plain);
     option.setValue("other");
     runtime.place(option, group);
@@ -662,4 +662,58 @@ test("moving an optgroup from an unbound select keeps its options reactive", () 
   runtime.optionsChanged(option);
   expect(app.querySelectorAll("select")[1].value).toBe("chosen");
   block.dispose();
+});
+
+test.each([
+  "<Stopper/>",
+  '<Stopper v-if="show"/>',
+  '<Stopper v-for="i in [1]"/>',
+  "<SlotHost><Stopper/></SlotHost>",
+])("disposing during %s stops enclosing mounts before their next sibling", (child) => {
+  const show = signal(false);
+  let dispose!: () => void;
+  const Stopper = { setup() { dispose(); return {}; }, render: compileRender("<b/>") };
+  const SlotHost = { setup: () => ({}), render: compileRender("<slot/><i/>") };
+  const { app, scope } = mountTemplate(`<section v-if="show">${child}<i/></section>`, { show, Stopper, SlotHost });
+  dispose = scope.dispose;
+  expect(() => { show.value = true; }).not.toThrow();
+  expect(app.childNodes.length).toBe(0);
+});
+
+test("a type import shadowed by a v-for alias is absent from the runnable module", () => {
+  const source = `<script setup lang="ts">
+    import { Row } from "./types";
+    import { format, cards } from "./format";
+    const rows: Row[] = ["a", "b"];
+    </script><template><p v-for="Row in rows">{{ format(Row) }}</p><row v-for="row in cards"/></template>`;
+  expect(compileSFC(source)).not.toContain('"./types"');
+  const { gui, app } = freshApp();
+  const card = { setup: () => ({}), render: compileRender("<b>card</b>") };
+  runtime.createApp(component(source, { format: (s: string) => s.toUpperCase(), cards: [card] })).mount(gui);
+  expect(app.querySelector("b")?.textContent).toBe("card");
+  expect(Array.from(app.querySelectorAll("p"), p => p.textContent)).toEqual(["A", "B"]);
+});
+
+test("template-only imports survive in loop sources, keys, handlers, models and component tags", () => {
+  const Card = { setup: () => ({}), render: compileRender("<b>{{label}}</b>") };
+  const model = reactive({ text: "initial" });
+  const calls: string[] = [];
+  const source = `<script setup lang="ts">
+    import { Row, rows, keyOf, accept, model, Card } from "./values";
+    </script><template><section v-for="Row in rows" :key="keyOf(Row)">
+    <Card :label="Row"/><input v-model="model.text"/><button @click="accept(Row)">go</button>
+    </section><i>{{Row}}</i></template>`;
+  const { gui, app } = freshApp();
+  runtime.createApp(component(source, {
+    Row: "outer", rows: ["inner"], keyOf: (s: string) => s, accept: (s: string) => calls.push(s), model, Card,
+  })).mount(gui);
+  expect(app.querySelector("i")?.textContent).toBe("outer");
+  expect(app.querySelector("b")?.textContent).toBe("inner");
+  const input = app.querySelector("input")!;
+  expect(input.value).toBe("initial");
+  input.value = "changed";
+  input.dispatchEvent(new Event("input"));
+  expect(model.text).toBe("changed");
+  app.querySelector("button")!.click();
+  expect(calls).toEqual(["inner"]);
 });

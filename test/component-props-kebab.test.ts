@@ -1,6 +1,7 @@
 import { createApp } from "../src/runtime/component.ts";
 import { test, expect } from "bun:test";
 import { freshApp, compileRender } from "./support.ts";
+import type { PropsOptions } from "../src/runtime/context.ts";
 import { signal } from "../src/reactivity.ts";
 
 // A parent that binds kebab-case attributes on a child (`attribute-name`,
@@ -9,11 +10,12 @@ import { signal } from "../src/reactivity.ts";
 // codegen camelise, the emitted getter key was the raw kebab string, so the
 // child's `_ctx.attributeName` lookup missed and read `undefined`.
 
-function mountWithChild(parentTemplate: string, childTemplate: string, state: Record<string, unknown>) {
+function mountWithChild(parentTemplate: string, childTemplate: string, state: Record<string, unknown>, props?: PropsOptions) {
   const { gui, app } = freshApp();
 
   const childRender = compileRender(childTemplate);
   const childModule = {
+    props,
     setup() {
       // Return nothing: the child reads `{{ attributeName }}` -> `_ctx.attributeName`,
       // which falls through createContext's props layer to the parent's camelised
@@ -51,8 +53,12 @@ test("dynamic kebab prop stays reactive under its camelCase name", () => {
   expect(app.querySelector("p")?.textContent).toBe("second");
 });
 
-test("a bare component prop is boolean and an explicit attribute stays a string", () => {
-  const { app } = mountWithChild('<Child disabled literal="true"/>',
-    '<p>{{ disabled === true }} {{ literal === "true" }}</p>', {});
-  expect(app.textContent).toBe("true true");
+test("the receiving component casts bare attributes according to its declared types", () => {
+  const { app } = mountWithChild(
+    '<Child flag label bool-first string-first foo-bar="foo-bar" literal="true" extra/>',
+    '<p>{{ flag === true }} {{ label === "" }} {{ boolFirst === true }} {{ stringFirst === "" }} {{ fooBar === true }} {{ literal === "true" }} {{ extra === "" }}</p>',
+    {},
+    { flag: Boolean, label: String, boolFirst: [Boolean, String], stringFirst: [String, Boolean], fooBar: Boolean },
+  );
+  expect(app.textContent).toBe("true true true true true true true");
 });

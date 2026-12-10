@@ -494,7 +494,7 @@ function transformComponent(node: ElementNode): IRComponent {
 
     props.push({
       name: prop.name,
-      value: prop.value?.content ?? true,
+      value: prop.value?.content ?? "",
       dynamic: false,
     });
   }

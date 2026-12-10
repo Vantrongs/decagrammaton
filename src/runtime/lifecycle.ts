@@ -16,6 +16,10 @@ export function isScopeDisposed(scope: Scope | undefined): boolean {
   return false;
 }
 
+export function isRenderDisposed(): boolean {
+  return isScopeDisposed(getCurrentScope());
+}
+
 interface Batch {
   registered: (() => void)[];
   mounted: (() => void)[];
