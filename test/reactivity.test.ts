@@ -295,3 +295,187 @@ test("standalone computed peeks in a scope release their upstream subscriptions"
   count.value = 2;
   expect(doubled.value).toBe(4);
 });
+
+test("late scoped peeks release standalone computed links after every mount", () => {
+  const source = signal(1);
+  for (const kind of ["watch", "watchEffect"]) {
+    for (const owned of [true, false]) {
+      for (let i = 0; i < 5; i++) {
+        const scope = createScope();
+        const show = signal(false);
+        const make = () => computed(() => source.value * 2);
+        const derived = owned ? scope.run(make) : make();
+        const seen: number[] = [];
+        scope.run(() => {
+          const read = () => { if (show.value) seen.push(derived.peek()); };
+          if (kind === "watch") reactivity.watch(show, read, { flush: "sync" });
+          else reactivity.watchEffect(read, { flush: "sync" });
+        });
+        show.value = true;
+        expect(seen).toEqual([2]);
+        scope.dispose();
+        expect(Reflect.get(source, "subs")).toBeUndefined();
+        expect(Reflect.get(source, "subsTail")).toBeUndefined();
+      }
+    }
+  }
+});
+
+test("computed peeks after owner disposal retain links only for live subscribers", () => {
+  const source = signal(1);
+  const scope = createScope();
+  const derived = scope.run(() => computed(() => source.value * 2));
+  expect(derived.peek()).toBe(2);
+  const seen: number[] = [];
+  const stop = renderEffect(() => seen.push(derived.value));
+  scope.dispose();
+  source.value++;
+  expect(seen).toEqual([2, 4]);
+  stop();
+  expect(derived.peek()).toBe(4);
+  expect(Reflect.get(source, "subs")).toBeUndefined();
+  source.value++;
+  expect(derived.peek()).toBe(6);
+  expect(Reflect.get(source, "subsTail")).toBeUndefined();
+});
+
+test("disposal while checking a computed chain leaves every link detached", () => {
+  const source = signal(0);
+  const scope = createScope();
+  const seen: number[] = [];
+  const inner = scope.run(() => {
+    const value = computed(() => {
+      if (source.value === 1) scope.dispose();
+      return source.value;
+    });
+    const doubled = computed(() => value.value * 2);
+    renderEffect(() => seen.push(doubled.value));
+    return value;
+  });
+  expect(() => { source.value = 1; }).not.toThrow();
+  for (const node of [source, inner]) {
+    expect(Reflect.get(node, "subs")).toBeUndefined();
+    expect(Reflect.get(node, "subsTail")).toBeUndefined();
+  }
+  expect(seen).toEqual([0]);
+});
+
+test("a stale scope cleanup remover cannot cancel a later registration", () => {
+  for (const register of [
+    (fn: () => void, scope: reactivity.Scope) => scope.addCleanup(fn),
+    reactivity.onDispose,
+  ]) {
+    const scope = createScope();
+    let calls = 0;
+    const cleanup = () => { calls++; };
+    const remove = register(cleanup, scope);
+    remove();
+    register(cleanup, scope);
+    remove();
+    scope.dispose();
+    expect(calls).toBe(1);
+  }
+});
+
+test("fixed properties read exactly and reject signal writes even after proxy creation", () => {
+  for (const freezeLater of [false, true]) {
+    const child = { n: 1 };
+    const x = signal("a");
+    const raw = { child, x };
+    if (!freezeLater) {
+      for (const key of ["child", "x"])
+        Object.defineProperty(raw, key, { writable: false, configurable: false });
+    }
+    const state = reactivity.deepSignal(raw);
+    const view = reactivity.readonlyDeepSignal(raw);
+    if (freezeLater) Object.freeze(raw);
+    expect(state.child).toBe(child);
+    expect(Object.is(state.x, x)).toBe(true);
+    expect(Reflect.set(state, "x", "b")).toBe(false);
+    expect(Reflect.set(view, "x", "b")).toBe(false);
+    expect(Reflect.set(view.child, "n", 2)).toBe(false);
+    expect(view.x).toBe("a");
+    expect(x.value).toBe("a");
+    expect(child.n).toBe(1);
+  }
+  const x = signal("a");
+  const state = reactivity.deepSignal(Object.defineProperty({}, "x", { value: x, configurable: true }));
+  expect(Reflect.set(state, "x", "b")).toBe(false);
+  expect(x.value).toBe("a");
+});
+
+test("typed array writes update indexed readers across views and publish complete mutations", () => {
+  const raw = new Uint8Array([5, 2, 1]);
+  const state = reactivity.deepSignal({ raw });
+  const view = reactivity.readonlyDeepSignal({ raw });
+  const seen: number[] = [];
+  const stop = renderEffect(() => seen.push(view.raw[0]));
+  const bytes = state.raw;
+  expect(bytes.buffer).toBe(raw.buffer);
+  expect(bytes.length).toBe(3);
+  bytes[0] = 6;
+  bytes[1] = 4;
+  bytes[0] = 262;
+  bytes.subarray(0, 1)[0] = 7;
+  expect(seen).toEqual([5, 6, 7]);
+  const snapshots: number[][] = [];
+  const unwatch = reactivity.watch(bytes, () => { snapshots.push([...bytes]); }, { flush: "sync" });
+  bytes.set([8, 3]);
+  expect(bytes.fill(2, 0, 1)).toBe(bytes);
+  bytes.copyWithin(0, 1);
+  bytes.reverse();
+  bytes.sort((a, b) => b - a);
+  expect(snapshots).toEqual([[8, 3, 1], [2, 3, 1], [3, 1, 1], [1, 1, 3], [3, 1, 1]]);
+  unwatch();
+  stop();
+});
+
+test("overlapping typed arrays track the bytes each element covers", () => {
+  const raw = new Uint8Array(4);
+  const words = reactivity.deepSignal(new Uint16Array(raw.buffer));
+  const bytes = reactivity.deepSignal(raw);
+  const seen: number[] = [];
+  const stop = renderEffect(() => seen.push(words[0]));
+  bytes[2] = 1;
+  Object.defineProperty(bytes, "1", { value: 1 });
+  expect(seen).toEqual([0, words[0]]);
+  expect(words[0]).not.toBe(0);
+  stop();
+});
+
+test("readonly typed arrays block indexed, method, callback and backing buffer writes", () => {
+  const raw = new Uint8Array([5, 4]);
+  for (const view of [
+    reactivity.readonlyDeepSignal({ raw }).raw,
+    reactivity.readonly(signal({ raw: signal(raw) })).value.raw,
+  ]) {
+    expect(Reflect.set(view, "0", 9)).toBe(false);
+    expect(Reflect.set(view.subarray(0), "0", 9)).toBe(false);
+    expect(Reflect.set(view.valueOf(), "0", 9)).toBe(false);
+    view.forEach((_, i, array) => { expect(Reflect.set(array, i, 9)).toBe(false); });
+    new Uint8Array(view.buffer)[0] = 9;
+    for (const mutate of [
+      () => view.set([9]), () => view.fill(9), () => view.copyWithin(0, 1),
+      () => view.reverse(), () => view.sort(),
+    ]) expect(mutate).toThrow(TypeError);
+    expect([...raw]).toEqual([5, 4]);
+  }
+});
+
+test("DataView and ArrayBuffer methods use their native receiver without exposing readonly storage", () => {
+  const bytes = new Uint8Array([5, 4]);
+  const raw = { data: new DataView(bytes.buffer), buffer: bytes.buffer };
+  const state = reactivity.deepSignal(raw);
+  const view = reactivity.readonlyDeepSignal(raw);
+  const seen: number[] = [];
+  const stop = renderEffect(() => seen.push(view.data.getUint8(0)));
+  state.data.setUint8(0, 6);
+  expect(seen).toEqual([5, 6]);
+  expect(() => view.data.setUint8(0, 9)).toThrow(TypeError);
+  new Uint8Array(view.data.buffer)[0] = 9;
+  expect(view.buffer.byteLength).toBe(2);
+  expect(new Uint8Array(view.buffer.slice(0))[0]).toBe(6);
+  expect(() => Reflect.get(view.buffer, "transfer")()).toThrow(TypeError);
+  expect([...bytes]).toEqual([6, 4]);
+  stop();
+});

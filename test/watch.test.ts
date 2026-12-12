@@ -203,3 +203,77 @@ test("resume during a callback waits for the current callback to finish", () => 
   expect(seen).toEqual(["start1", "end1", "start2", "end2"]);
   handle();
 });
+
+for (const kind of ["watch", "watchEffect"]) {
+  test("sync " + kind + " cleanup can stop or supersede the next delivery", () => {
+    for (const action of ["stop", "write"]) {
+      const source = signal(0);
+      const events: string[] = [];
+      function run(n: number, onCleanup: (fn: () => void) => void) {
+        events.push("run" + n);
+        onCleanup(() => {
+          events.push("clean" + n);
+          if (n !== 1) return;
+          if (action === "stop") handle.stop();
+          else source.value = 3;
+        });
+      }
+      const handle = kind === "watch"
+        ? watch(source, (n, _, register) => run(n, register), { immediate: true, flush: "sync" })
+        : watchEffect(register => run(source.value, register), { flush: "sync" });
+      source.value = 1;
+      source.value = 2;
+      source.value = 4;
+      handle.stop();
+      const expected = ["run0", "clean0", "run1", "clean1"];
+      if (action === "write") expected.push("run3", "clean3", "run4", "clean4");
+      expect(events).toEqual(expected);
+    }
+  });
+}
+
+test("registrations from superseded sync callbacks cannot overwrite the current cleanup", () => {
+  const source = signal(0);
+  const events: string[] = [];
+  const handle = watch(source, (n, _, register) => {
+    events.push("run" + n);
+    if (n === 1) source.value = 2;
+    if (n === 3) handle.stop();
+    register(() => { events.push("clean" + n); });
+    if (n === 2) return () => { events.push("returned" + n); };
+  }, { flush: "sync" });
+  source.value = 1;
+  source.value = 3;
+  source.value = 4;
+  expect(events).toEqual(["run1", "run2", "clean1", "returned2", "clean2", "run3", "clean3"]);
+});
+
+test("direct watches observe WeakMap replacements and non-enumerable writes", () => {
+  const key = {};
+  for (const initial of [() => 1, () => signal(1)]) {
+    const map = reactive(new WeakMap([[key, initial()]]));
+    const obj = reactive(Object.defineProperty({ x: initial() }, "x", { enumerable: false }));
+    const events: string[] = [];
+    const stopMap = watch(map, () => { events.push("map"); }, { flush: "sync" });
+    const stopObj = watch(obj, () => { events.push("object"); }, { flush: "sync" });
+    map.set(key, 2);
+    obj.x = 2;
+    map.set(key, 2);
+    obj.x = 2;
+    stopMap();
+    stopObj();
+    expect(events).toEqual(["map", "object"]);
+  }
+});
+
+test("non-finite watch depth traverses cyclic objects once", () => {
+  for (const deep of [NaN, Infinity, -Infinity]) {
+    const root = reactive<{ child: { n: number }; self?: unknown }>({ child: { n: 1 } });
+    root.self = root;
+    let calls = 0;
+    const stop = watch(root, () => { calls++; }, { deep, flush: "sync" });
+    root.child.n++;
+    stop();
+    expect(calls).toBe(1);
+  }
+});

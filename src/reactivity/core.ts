@@ -61,9 +61,10 @@ export class Scope {
 
   addCleanup(cleanup: Cleanup): () => void {
     if (this.disposed) return immediate(cleanup);
-    this.cleanups.add(cleanup);
+    const entry = () => cleanup();
+    this.cleanups.add(entry);
     return () => {
-      this.cleanups.delete(cleanup);
+      this.cleanups.delete(entry);
     };
   }
 
@@ -150,7 +151,8 @@ const queue: EffectNode[] = [];
 let cursor = 0;
 let batching = 0;
 const graph = system.createReactiveSystem({
-  update: (node) => (node as ComputedNode).update(),
+  // checkDirty can unwind through links removed by a getter disposing its scope.
+  update: (node) => !!node.subs && (node as ComputedNode).update(),
   notify(node) {
     node.flags &= ~F.Watching;
     queue.push(node as EffectNode);
@@ -279,6 +281,8 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
   private readonly setter?: (next: T) => void;
   currentValue: T | undefined;
   private failure?: { error: unknown };
+  private readonly ownerScope = currentScope;
+  private detach?: () => void;
 
   constructor(source: (() => T) | Writable<T>) {
     this.getter = typeof source === "function" ? source : source.get;
@@ -286,6 +290,8 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
   }
 
   disconnect() {
+    this.detach?.();
+    this.detach = undefined;
     this.flags = F.Mutable | F.Dirty;
     this.depsTail = undefined;
     purge(this);
@@ -310,13 +316,18 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
     const reader = subscriber();
     if (reader) graph.link(this, reader, cycle);
     if (dirty(this)) {
-      const standalone = !this.subs && !this.deps && currentScope;
       if (this.update() && this.subs) graph.shallowPropagate(this.subs);
-      // A standalone setup read or peek has no downstream link to unlink.
-      if (standalone && this.deps)
-        standalone.addCleanup(() => {
+    }
+    // A standalone read has no downstream link to unlink on disposal.
+    if (!this.subs && this.deps && !this.detach) {
+      const scope = this.ownerScope ?? currentScope;
+      if (scope?.isDisposed) this.disconnect();
+      else if (scope) {
+        this.detach = scope.addCleanup(() => {
+          this.detach = undefined;
           if (!this.subs) this.disconnect();
         });
+      }
     }
     if (this.failure) {
       if (!this.deps) this.flags |= F.Dirty;
@@ -357,6 +368,7 @@ export class EffectNode<T = unknown> implements ReactiveNode {
   deps?: Link;
   depsTail?: Link;
   flags: Flags = F.Watching | F.Dirty;
+  private readonly ownerScope = currentScope;
   private paused = false;
   private running = 0;
   private resumePending = false;
@@ -379,18 +391,28 @@ export class EffectNode<T = unknown> implements ReactiveNode {
 
   private run = () => {
     if (this.paused || !this.flags) return;
-    if (!dirty(this)) {
-      if (this.deps) this.flags = F.Watching;
-      return;
-    }
+    const previous = currentScope;
+    currentScope = this.ownerScope;
     this.running++;
     try {
-      this.flags = F.Watching;
-      this.options?.before?.();
-      if (!this.flags) return;
+      if (!dirty(this)) {
+        if (this.deps) this.flags = F.Watching;
+        return;
+      }
+      // Cleanup writes are already covered by the read about to run.
+      if (this.options?.before) {
+        this.flags &= ~F.Watching;
+        try {
+          this.options.before();
+        } finally {
+          if (this.flags) this.flags = F.Watching;
+        }
+        if (!this.flags) return;
+      }
       const value = collect(this, F.Watching, this.read);
       if (this.after && this.flags) untracked(() => this.after!(value));
     } finally {
+      currentScope = previous;
       if (!--this.running && this.resumePending) this.resume();
     }
   };
@@ -414,7 +436,7 @@ export class EffectNode<T = unknown> implements ReactiveNode {
   }
 
   start() {
-    this.detach = currentScope?.addCleanup(this.stop);
+    this.detach = this.ownerScope?.addCleanup(this.stop);
     try {
       this.run();
     } catch (error) {

@@ -1,4 +1,5 @@
 import {
+  drain,
   EffectNode,
   isSignal,
   untracked,
@@ -9,7 +10,7 @@ import {
   type Signal,
   type WatchHandle,
 } from "./core.ts";
-import { isDeepSignal, isRaw, type DeepSignal, type ReadonlyDeepSignal } from "./deep.ts";
+import { isDeepSignal, isRaw, trackTraversal, type DeepSignal, type ReadonlyDeepSignal } from "./deep.ts";
 
 interface WatchEffectOptions {
   flush?: "pre" | "post" | "sync";
@@ -90,11 +91,12 @@ export function nextTick<T>(fn?: () => T) {
   return (pending ?? Promise.resolve()).then(fn);
 }
 
-function traverse(value: unknown, depth: number, seen = new Map<object, number>()) {
+function traverse(value: unknown, depth: number, direct = false, seen = new Map<object, number>()) {
   if (depth <= 0 || isRaw(value) || !value || typeof value !== "object" || (seen.get(value) ?? 0) >= depth)
     return;
+  if (trackTraversal(value, direct)) return;
   seen.set(value, depth);
-  const visit = (child: unknown) => traverse(child, depth - 1, seen);
+  const visit = (child: unknown) => traverse(child, depth - 1, false, seen);
   if (isSignal(value)) visit(value.value);
   else if (value instanceof Map)
     value.forEach((v, k) => {
@@ -119,9 +121,10 @@ function read(source: unknown, deep?: boolean | number) {
         ? source()
         : source;
   // Numeric depth starts at the source's own properties (depth zero).
-  if (typeof deep === "number") traverse(value, Math.max(0, deep) + 1);
-  else if (deep ?? direct) traverse(value, Infinity);
-  else if (deep === false) traverse(value, 1);
+  if (typeof deep === "number")
+    traverse(value, Number.isFinite(deep) ? Math.max(0, deep) + 1 : Infinity, direct);
+  else if (deep ?? direct) traverse(value, Infinity, direct);
+  else if (deep === false) traverse(value, 1, direct);
   return value;
 }
 
@@ -132,17 +135,19 @@ function runCleanup(fn: Cleanup) {
 
 function lifecycle() {
   let generation = 0;
-  let cleanup: Cleanup | undefined;
+  let cleanups: Cleanup[] | undefined;
   function clear() {
-    generation++;
-    const previous = cleanup;
-    cleanup = undefined;
-    if (previous) runCleanup(previous);
+    const run = ++generation;
+    const previous = cleanups;
+    cleanups = undefined;
+    if (previous?.length === 1) runCleanup(previous[0]);
+    else if (previous) untracked(() => drain(previous));
+    return run === generation;
   }
   function invoke(fn: WatchEffect) {
     const run = generation;
     function register(next: Cleanup) {
-      if (run === generation) cleanup = next;
+      if (run === generation) (cleanups ??= []).push(next);
       else runCleanup(next);
     }
     const result = fn(register);
@@ -212,8 +217,7 @@ export function watch(
           : Object.is(value, old);
       if (same) return;
     }
-    clear();
-    invoke((onCleanup) => callback(value, old, onCleanup));
+    if (clear()) invoke((onCleanup) => callback(value, old, onCleanup));
   }
   return new EffectNode(getter, deliver, {
     ...options,

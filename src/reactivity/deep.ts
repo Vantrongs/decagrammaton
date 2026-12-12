@@ -12,7 +12,8 @@ import {
   type Signal,
 } from "./core.ts";
 
-type Atomic = ((...args: unknown[]) => unknown) | Exclude<ArrayBufferView, DataView>;
+type Binary = ArrayBufferView | ArrayBufferLike;
+type Atomic = ((...args: unknown[]) => unknown) | Binary;
 type Collection = Map<unknown, unknown> | Set<unknown> | WeakMap<object, unknown> | WeakSet<object>;
 type Member<T> = T extends ReadonlySignal<infer U> ? U : DeepSignal<T>;
 export type DeepSignal<T> = T extends Atomic | Date | RegExp
@@ -31,7 +32,9 @@ export type DeepSignal<T> = T extends Atomic | Date | RegExp
 
 type ReadonlyMember<T> = T extends ReadonlySignal<infer U> ? ReadonlyValue<U> : ReadonlyDeepSignal<T>;
 export type ReadonlyDeepSignal<T> = T extends Atomic
-  ? T
+  ? T extends Binary
+    ? Readonly<T>
+    : T
   : T extends Map<infer K, infer V>
     ? ReadonlyMap<K, ReadonlyMember<V>>
     : T extends Set<infer V>
@@ -86,6 +89,7 @@ function skip(value: unknown) {
 }
 
 const iteration = Symbol("iteration");
+const mutationsKey = Symbol("mutations");
 const mapKeys = Symbol("map keys");
 const dependencies = new WeakMap<object, Map<unknown, Dependency>>();
 
@@ -104,6 +108,19 @@ function track(target: object, key: unknown, type: "get" | "has" | "iterate" = "
   }
   dep.track();
   if (reader instanceof EffectNode) reader.options?.onTrack?.({ effect: reader, target, type, key });
+}
+
+export function trackTraversal(source: object, direct: boolean) {
+  const target = raw.get(source);
+  if (!target) return ArrayBuffer.isView(source);
+  // Views share storage. One dependency replaces walking every byte.
+  if (ArrayBuffer.isView(target)) {
+    track(target.buffer, mutationsKey, "iterate");
+    return true;
+  }
+  // Weak keys and non-enumerable properties are invisible to traversal.
+  if (direct) track(target, mutationsKey, "iterate");
+  return false;
 }
 
 function index(key: unknown): key is string {
@@ -132,11 +149,12 @@ function trigger(
     dep.trigger();
   }
   batch(() => {
-    if (type === "clear") {
+    if (type === "clear" || key === mutationsKey) {
       for (const dep of keys.values()) notify(dep);
       return;
     }
     notify(keys.get(key));
+    notify(keys.get(mutationsKey));
     if (type !== "set" || target instanceof Map) notify(keys.get(iteration));
     if (target instanceof Map && type !== "set") notify(keys.get(mapKeys));
     if (Array.isArray(target)) {
@@ -146,6 +164,19 @@ function trigger(
         for (const [k, dep] of keys) if (index(k) && Number(k) >= target.length) notify(dep);
       }
     }
+  });
+}
+
+function writeSignal(target: object, key: unknown, box: Signal<unknown>, next: unknown, hidden: boolean) {
+  if (!hidden || !dependencies.get(target)?.has(mutationsKey)) {
+    box.value = next;
+    return;
+  }
+  batch(() => {
+    const previous = box.peek();
+    box.value = next;
+    const actual = box.peek();
+    if (!Object.is(previous, actual)) trigger(target, "set", key, actual);
   });
 }
 
@@ -184,7 +215,8 @@ function collectionMethods(target: Collection, wrap: Wrap, locked: boolean) {
       const had = map.has(k);
       const previous = map.get(k);
       const next = toRawDeepSignal(value);
-      if (isSignal(previous) && !isSignal(next)) previous.value = next;
+      if (isSignal(previous) && !isSignal(next))
+        writeSignal(target, k, previous, next, target instanceof WeakMap);
       else if (!had || !Object.is(previous, next)) {
         map.set(k, next);
         trigger(target, had ? "set" : "add", k, next);
@@ -243,12 +275,64 @@ const mutations = new Set([
   "copyWithin",
   "fill",
 ]);
+
+function binaryPrototype(target: object) {
+  if (ArrayBuffer.isView(target))
+    return target instanceof DataView ? DataView.prototype : Object.getPrototypeOf(Uint8Array.prototype);
+  if (target instanceof ArrayBuffer) return ArrayBuffer.prototype;
+  if (typeof SharedArrayBuffer !== "undefined" && target instanceof SharedArrayBuffer)
+    return SharedArrayBuffer.prototype;
+}
+
+function binaryMember(proto: object, target: object, key: PropertyKey, receiver: object, locked: boolean) {
+  const storage = ArrayBuffer.isView(target) ? target.buffer : target;
+  const member = Reflect.get(proto, key, target);
+  if (typeof member !== "function") {
+    track(storage, key === "buffer" && locked ? mutationsKey : key);
+    // A native view constructed over the original buffer could bypass the proxy.
+    return locked && key === "buffer" ? member.slice(0) : member;
+  }
+  const writes =
+    typeof key === "string" &&
+    (mutations.has(key) || key.startsWith("set") || key === "resize" || key === "grow" ||
+      key === "transfer" || key === "transferToFixedLength");
+  return (...args: unknown[]) => {
+    if (writes && locked) throw new TypeError("Cannot mutate a readonly buffer.");
+    if (!writes && key !== "subarray") track(storage, mutationsKey);
+    if (key === "set") args[0] = toRawDeepSignal(args[0]);
+    const callback = args[0];
+    if (typeof callback === "function" && key !== "sort" && key !== "toSorted") {
+      // Typed array callbacks receive the native array as their last argument.
+      args[0] = function (this: unknown, ...values: unknown[]) {
+        values[values.length - 1] = receiver;
+        return Reflect.apply(callback, this, values);
+      };
+    }
+    const result = Reflect.apply(member, target, args);
+    if (writes) trigger(storage, "set", mutationsKey);
+    if (key === "subarray") return observe(result as object, locked, true);
+    return result === target ? receiver : result;
+  };
+}
+
+function typedIndex(view: ArrayBufferView, key: string, write: boolean) {
+  if (!write && !subscriber()) return;
+  // Overlapping views can have different element widths. Use native dimensions
+  // because an own BYTES_PER_ELEMENT property can shadow the intrinsic.
+  const proto = Object.getPrototypeOf(Uint8Array.prototype);
+  const width = Reflect.get(proto, "byteLength", view) / Reflect.get(proto, "length", view);
+  const offset = Reflect.get(proto, "byteOffset", view) + Number(key) * width;
+  for (let i = 0; i < width; ++i) {
+    if (write) trigger(view.buffer, "set", offset + i);
+    else track(view.buffer, offset + i);
+  }
+}
+
 function observe(source: object, locked: boolean, deep: boolean): object {
   if (!object(source)) throw new TypeError("This object can't be observed.");
   if (!locked && raw.has(source)) return source;
   const target = toRawDeepSignal(source);
-  if (skip(target) || target instanceof Date || target instanceof RegExp || ArrayBuffer.isView(target))
-    return target;
+  if (skip(target) || target instanceof Date || target instanceof RegExp) return target;
   const cache = locked ? (deep ? protectedDeep : protectedShallow) : deep ? mutable : shallow;
   const known = cache.get(target);
   if (known) return known;
@@ -261,6 +345,8 @@ function observe(source: object, locked: boolean, deep: boolean): object {
     target instanceof Map || target instanceof Set || target instanceof WeakMap || target instanceof WeakSet
       ? collectionMethods(target, wrap, locked)
       : undefined;
+  const binary = binaryPrototype(target);
+  const typed = ArrayBuffer.isView(target) && !(target instanceof DataView) ? target : undefined;
   const array = Array.isArray(target);
   // A frozen data property may only return its exact value from a Proxy get
   // trap. A separate target lets the view return protected children instead.
@@ -268,6 +354,16 @@ function observe(source: object, locked: boolean, deep: boolean): object {
   const base = facade ? (array ? [] : Object.create(Object.getPrototypeOf(target))) : target;
   const proxy: object = new Proxy(base, {
     get(_, key, receiver) {
+      if (!facade) {
+        const desc = Reflect.getOwnPropertyDescriptor(target, key);
+        if (desc && !desc.configurable && ("value" in desc ? !desc.writable : !desc.get)) return desc.value;
+      }
+      if (typed && index(key)) {
+        typedIndex(typed, key, false);
+        return Reflect.get(target, key);
+      }
+      if (binary && key !== "constructor" && Object.hasOwn(binary, key) && !Object.hasOwn(target, key))
+        return binaryMember(binary, target, key, receiver, locked);
       if (methods && Object.hasOwn(methods, key) && key in target) return Reflect.get(methods, key, receiver);
       if (array && typeof key === "string") {
         if (mutations.has(key))
@@ -312,14 +408,21 @@ function observe(source: object, locked: boolean, deep: boolean): object {
     },
     set(_, key, value, receiver) {
       if (locked) return false;
-      const had = Object.hasOwn(target, key);
-      const old = untracked(() => Reflect.get(target, key, receiver));
-      const next = toRawDeepSignal(value);
-      if (had && isSignal(old) && !isSignal(next)) {
-        old.value = next;
+      const desc = Reflect.getOwnPropertyDescriptor(target, key);
+      if (desc && ("value" in desc ? !desc.writable : !desc.set)) return false;
+      if (typed && index(key)) {
+        if (!Reflect.set(target, key, value)) return false;
+        if (!Object.is(desc?.value, Reflect.get(target, key))) batch(() => typedIndex(typed, key, true));
         return true;
       }
-      const setter = Object.getOwnPropertyDescriptor(target, key)?.set;
+      const had = !!desc;
+      const old = untracked(() => Reflect.get(target, key, receiver));
+      const next = toRawDeepSignal(value);
+      if (desc?.writable && isSignal(old) && !isSignal(next)) {
+        writeSignal(target, key, old, next, !desc.enumerable);
+        return true;
+      }
+      const setter = desc?.set;
       if (!Reflect.set(target, key, next, setter ? receiver : target)) return false;
       const actual = setter ? untracked(() => Reflect.get(target, key, receiver)) : next;
       if (!had || !Object.is(old, actual)) trigger(target, had ? "set" : "add", key, actual);
@@ -337,6 +440,10 @@ function observe(source: object, locked: boolean, deep: boolean): object {
       const old = Object.getOwnPropertyDescriptor(target, key);
       if ("value" in desc) desc.value = toRawDeepSignal(desc.value);
       if (!Reflect.defineProperty(target, key, desc)) return false;
+      if (typed && index(key)) {
+        if (!Object.is(old?.value, Reflect.get(target, key))) batch(() => typedIndex(typed, key, true));
+        return true;
+      }
       if (!old || !("value" in desc) || !Object.is(old.value, desc.value))
         trigger(target, old ? "set" : "add", key, desc.value);
       return true;
