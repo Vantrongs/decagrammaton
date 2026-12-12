@@ -1,10 +1,11 @@
 import {
   tokenizer, parseExpressionAt, type Node as AcornNode, type AnyNode,
-  type Function as AcornFunction, type AwaitExpression, type Identifier,
+  type Function as AcornFunction, type AwaitExpression, type ClassExpression, type Identifier,
 } from "acorn";
 import * as walk from "acorn-walk";
 import { isGloballyAllowed } from "@vue/shared";
 import { DecaCompileError } from "../errors.ts";
+import { freeReferences } from "../scope.ts";
 
 // Rewrite a template expression so its free identifiers resolve against the
 // component's runtime context object (`_ctx`).
@@ -38,6 +39,7 @@ interface Reference {
 
 interface PrefixState {
   locals: ReadonlySet<string>;
+  classFree?: ReadonlySet<number>;
   refs: Reference[];
   bindings?: Set<string>;
   async?: boolean;
@@ -59,7 +61,7 @@ const expressionOptions = {
 function parseExpression(source: string): AcornNode {
   let node: AcornNode;
   try {
-    node = parseExpressionAt(source, 0, expressionOptions);
+    node = parseExpressionAt(source, 0, source.includes("class") ? { ...expressionOptions, ranges: true } : expressionOptions);
     if (node.end < source.length &&
         tokenizer(source.slice(node.end), expressionOptions).getToken().type.label !== "eof")
       throw new DecaCompileError("Unexpected trailing content.");
@@ -74,6 +76,7 @@ function parseExpression(source: string): AcornNode {
 
 function recordIdentifier(node: AcornNode, state: PrefixState): void {
   const { name, start, end } = node as Identifier;
+  if (state.classFree && !state.classFree.has(start)) return;
   if (!state.locals.has(name)) state.refs.push({ name, start, end, locals: state.locals });
 }
 
@@ -167,6 +170,11 @@ function walkAssignment(
 
 const VISITORS = {
   Identifier: recordIdentifier,
+  ClassExpression(node: ClassExpression, state: PrefixState, callback: walk.WalkerCallback<PrefixState>) {
+    // Static blocks allow full statement scopes, including hoisted declarations.
+    const classFree = state.classFree ?? new Set(freeReferences(node).map(ref => ref.identifier.range![0]));
+    walk.base.ClassExpression!(node, { ...state, classFree }, callback);
+  },
   VariablePattern(node: Identifier, state: PrefixState) { state.bindings?.add(node.name); },
   AwaitExpression(node: AwaitExpression, state: PrefixState, callback: walk.WalkerCallback<PrefixState>) {
     if (!state.async) throw new DecaCompileError("Template await requires an async function.");

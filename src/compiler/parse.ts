@@ -30,8 +30,11 @@ function parseBlocks(source: string, options: ParserOptions) {
   for (const node of root.children) {
     if (node.type === NodeTypes.INTERPOLATION)
       analyzeTemplate({ ...root, children: [node] });
-    if (node.type === NodeTypes.ELEMENT && node.props.some(p => p.type === NodeTypes.DIRECTIVE))
+    if (node.type === NodeTypes.ELEMENT && node.props.some(p => p.type === NodeTypes.DIRECTIVE)) {
+      if (node.props.some(p => p.type === NodeTypes.DIRECTIVE && p.name === "slot"))
+        throw new DecaCompileError(`v-slot is unsupported on SFC block <${node.tag}>.`);
       analyzeTemplate({ ...root, children: [{ ...node, children: [] }] });
+    }
   }
   return root;
 }

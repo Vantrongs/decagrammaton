@@ -88,6 +88,8 @@ export function analyzeTemplate(root?: RootNode): TemplateAnalysis {
     // Validate even expressions that have no render code, e.g. a non-loop :key.
     for (const prop of node.props) {
       if (prop.type !== NodeTypes.DIRECTIVE) continue;
+      if (prop.name === "for" && prop !== loop)
+        throw new DecaCompileError(`Multiple v-for directives on <${node.tag}>.`);
       collect(prop.arg, locals);
       if (prop !== loop) collect(prop.exp, locals, prop.name);
     }

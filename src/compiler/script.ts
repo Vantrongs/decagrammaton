@@ -10,6 +10,7 @@ import {
 } from "@vue/compiler-core";
 import { analyzeTemplate, type TemplateAnalysis } from "./template/analysis.ts";
 import { DecaCompileError } from "./errors.ts";
+import { freeReferences } from "./scope.ts";
 import { parse, type Program } from "acorn";
 import { full } from "acorn-walk";
 import { createRequire } from "node:module";
@@ -29,7 +30,7 @@ export function transpileScript(script: string): string {
   const result = ts.transpileModule(script, {
     reportDiagnostics: true,
     compilerOptions: {
-      target: ts.ScriptTarget.ESNext,
+      target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.ESNext,
       verbatimModuleSyntax: false,
     },
@@ -59,8 +60,7 @@ function* emitsMacros(statements: NonNullable<SFCScriptBlock["scriptSetupAst"]>)
 
 function protectLocalCalls(descriptor: SFCDescriptor): SFCDescriptor {
   const setup = descriptor.scriptSetup!;
-  // A local and its call need two identifiers. Escapes can spell either.
-  if (!/defineEmits[\s\S]*defineEmits|\\u/.test(setup.content)) return descriptor;
+  if (!/defineEmits|\\u/.test(setup.content)) return descriptor;
   const { program } = babelParse(setup.content, {
     sourceType: "module",
     plugins: setup.lang === "ts" ? ["typescript", "decorators-legacy"] : [],
@@ -71,6 +71,8 @@ function protectLocalCalls(descriptor: SFCDescriptor): SFCDescriptor {
           (spec.type !== "ImportSpecifier" || spec.importKind !== "type")))
       throw new DecaCompileError("defineEmits is unsupported.");
   }
+  // A local and its call need two identifiers. A Vue import alone is already invalid.
+  if (!/defineEmits[\s\S]*defineEmits|\\u/.test(setup.content)) return descriptor;
   // Keep the call for scope resolution after TypeScript has lowered its bindings.
   let edits: MagicString | undefined;
   for (const { node, call } of emitsMacros(program.body)) {
@@ -88,13 +90,12 @@ function protectLocalCalls(descriptor: SFCDescriptor): SFCDescriptor {
 
 function checkEmits(ast: Program, calls: Set<number>, compiled: SFCScriptBlock) {
   if (!calls.size) return;
-  if (compiled.scriptSetupAst!.some(node => node.type === "TSDeclareFunction" && node.declare && node.id?.name === "defineEmits"))
+  if (compiled.scriptSetupAst!.some(node =>
+    (node.type === "TSDeclareFunction" && node.declare && node.id?.name === "defineEmits") ||
+    (node.type === "VariableDeclaration" && node.declare &&
+      node.declarations.some(({ id }) => id.type === "Identifier" && id.name === "defineEmits"))))
     return;
-  const { analyze }: typeof import("eslint-scope") = require("eslint-scope");
-  const scopes = analyze(ast as Parameters<typeof analyze>[0], {
-    sourceType: "module", ecmaVersion: 2024, ignoreEval: true,
-  });
-  for (const { identifier } of scopes.globalScope!.through) {
+  for (const { identifier } of freeReferences(ast)) {
     if (calls.has(identifier.range![0])) throw new DecaCompileError("defineEmits is unsupported.");
   }
 }

@@ -879,6 +879,29 @@ test("do-while body and test references are spliced in source order", () => {
   expect(code).toContain("do { _ctx.tick() } while (_ctx.running)");
 });
 
+test.each([
+  "for (const Row of rows) { use(Row) }",
+  "try { throw 1 } catch (Row) { use(Row) }",
+  "{ const Row = 1; use(Row) }",
+  "visit(1); function visit(Row) { use(Row) }",
+])("class static block locals shadow type imports in %s", body => {
+  const code = compileSFC(`<script setup lang="ts">
+    import { Row } from "./types"
+    const rows: Row[] = []
+    </script><template>{{ class { static { ${body} } } }}</template>`);
+  expect(code).not.toContain("./types");
+  expect(code).toContain("_ctx.use(Row)");
+  expect(code).not.toContain("_ctx.visit");
+});
+
+test("block locals do not hide later free references in a class", () => {
+  const { app } = mountTemplate(
+    "{{ (class { static { { const Row = 1; use(Row) } this.value = Row } }).value }}",
+    { Row: 42, use: (row: number) => expect(row).toBe(1) },
+  );
+  expect(app.textContent).toBe("42");
+});
+
 test("hyphenated component names use setup bindings alongside namespace components", () => {
   const source = `<script setup lang="ts">
     import { AppSwitch, My3d, AppDefault, Foo3D, Icons } from "./components"
@@ -899,6 +922,11 @@ test.each([
   '<script setup :bad="a +">const x = 1</script><template/>',
   '<style :bad="a +"></style><template/>',
   '<custom :[a+]="x"/><template/>',
+  '<template v-slot="a + b"/>',
+  '<script setup #default>const x = 1</script><template/>',
+  '<style v-slot="props"></style><template/>',
+  '<custom #default="props"/><template/>',
+  '<template><p v-for="x in rows" v-for:[arg]="a+b in rows"/></template>',
   '{{ a + }}<template/>',
 ])("discarded expressions still fail validation in %s", source => {
   expect(() => compileSFC(source)).toThrow(DecaCompileError);
@@ -941,6 +969,18 @@ test("context allocation skips every colliding local and otherwise keeps _ctx", 
   expect(app.textContent).toBe("3");
 });
 
+test.each(["", "static value = defineEmits()"])("a TS class decorator runs with class body %s", body => {
+  const Card = component(`<script setup lang="ts">
+    let called = false
+    function mark() { called = true }
+    const defineEmits = () => 42
+    @mark class Example { ${body} }
+    </script><template>{{ called }}:{{ Example.value }}</template>`);
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe(body ? "true:42" : "true:");
+});
+
 test("TypeScript parameter properties and merged namespaces bind defineEmits in emitted JS", () => {
   const Card = component(`<script setup lang="ts">
     let called = false
@@ -966,12 +1006,34 @@ test.each(["js", "ts"])("a top-level %s function named defineEmits keeps its ret
   expect(app.textContent).toBe("42");
 });
 
-test("a declared ambient function survives type erasure as an external reference", () => {
+test.each(["js", "ts"])("a standalone Vue defineEmits import fails in %s setup", lang => {
+  expect(() => compileSFC(`<script setup lang="${lang}">import { defineEmits } from "vue"</script>
+    <template>{{ defineEmits() }}</template>`)).toThrow(DecaCompileError);
+});
+
+test("type-only Vue imports do not introduce runtime macros", () => {
+  const code = compileSFC(`<script setup lang="ts">import type { defineEmits } from "vue"</script>`);
+  expect(code).not.toContain("defineEmits");
+});
+
+test.each([
+  "declare function defineEmits(): void",
+  "declare const a: number, defineEmits: () => number",
+  "declare let defineEmits: () => void",
+  "declare var defineEmits: () => void",
+])("ambient value survives type erasure in %s", declaration => {
   const code = compileSFC(`<script setup lang="ts">
-    declare function defineEmits(): void
+    ${declaration}
     function run() { defineEmits() }
     </script>`);
   expect(code).toContain("defineEmits()");
+});
+
+test("a type alias cannot bind a defineEmits call", () => {
+  expect(() => compileSFC(`<script setup lang="ts">
+    type defineEmits = () => number
+    const result = defineEmits()
+    </script>`)).toThrow(DecaCompileError);
 });
 
 test.each([

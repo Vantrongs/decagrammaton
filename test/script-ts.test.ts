@@ -167,7 +167,11 @@ const x: ComponentModule | null = null;
 test("plain JS setup leaves TypeScript unloaded until the first TS component", () => {
   const child = Bun.spawnSync([process.execPath, "-e", `
     import { compile } from "./src/compiler/compile.ts";
+    import { DecaCompileError } from "./src/compiler/errors.ts";
+    import { throws } from "node:assert/strict";
     const path = require.resolve("typescript");
+    throws(() => compile('<script setup>import { defineEmits } from "vue"</script>', "Vue.vue", "test"), DecaCompileError);
+    compile('<template>{{ class { static { for (const Row of rows) use(Row) } } }}</template>', "Class.vue", "test");
     for (const lang of ["js", "ts"]) {
       compile('<script setup lang="' + lang + '">const x = 1</script><template>{{ x }}</template>', "Test.vue", "test");
       compile('<script setup>function run(defineEmits) { defineEmits() }</script>', "Local.vue", "test");
