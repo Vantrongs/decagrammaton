@@ -1,7 +1,8 @@
 import { test, expect, describe } from "bun:test";
 import { compileRender, freshApp } from "./support.ts";
 import { provide, inject } from "../src/runtime/instance.ts";
-import { signal } from "../src/reactivity.ts";
+import { getCurrentScope, signal } from "../src/reactivity.ts";
+import { group, mountFragment, place } from "../src/runtime/fragment.ts";
 import { createApp, type ComponentModule } from "../src/runtime/component.ts";
 import { onMounted, onUnmounted } from "../src/runtime/lifecycle.ts";
 
@@ -195,4 +196,49 @@ test("v-if unmounts and removes the old branch before setting up the replacement
   expect(calls).toEqual(["old unmounted", "new setup"]);
   expect(app.querySelectorAll("#shared")).toHaveLength(1);
   dispose();
+});
+
+test("fragment rollback drains every registered node after hooks, including a failed insertion", () => {
+  const calls: string[] = [];
+  const { gui } = freshApp();
+  const failure = new Error("insertion failed");
+  const errors = [new Error("first cleanup"), new Error("second cleanup")];
+  const parent = {
+    ...gui,
+    appendChild() {
+      if (calls.length) throw failure;
+      calls.push("insert");
+    },
+  };
+  let caught: unknown;
+  try {
+    mountFragment(() => {
+      onUnmounted(() => { calls.push("hook"); });
+      return group(errors.map((error, index) => place({
+        ...gui.createTextNode(),
+        dispose() {
+          calls.push("dispose " + index);
+          throw error;
+        },
+      }, parent)));
+    });
+  } catch (error) {
+    caught = error;
+  }
+  expect(calls).toEqual(["insert", "hook", "dispose 1", "dispose 0"]);
+  expect(caught).toMatchObject({
+    cause: failure, errors: [failure, { errors: [{ errors: [errors[1], errors[0]] }] }],
+  });
+});
+
+test("placing after disposal immediately releases the node without inserting it", () => {
+  const { gui, app } = freshApp();
+  const node = gui.createDiv();
+  const fragment = mountFragment(() => {
+    getCurrentScope()!.dispose();
+    return place(node, gui);
+  });
+  expect(app.childNodes.length).toBe(0);
+  expect(() => gui.appendChild(node)).toThrow();
+  fragment.dispose();
 });

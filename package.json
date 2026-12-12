@@ -2,6 +2,7 @@
   "name": "decagrammaton",
   "version": "1.0.3",
   "type": "module",
+  "sideEffects": false,
   "description": "A Vue 3-like JavaScript framework designed for Secure ECMAScript compartments",
   "license": "GPL-3.0-only",
   "keywords": [
@@ -69,7 +70,7 @@
     "vue": "^3.5.39"
   },
   "dependencies": {
-    "@sigrea/core": "^0.7.2",
+    "alien-signals": "^3.2.1",
     "@vue/compiler-core": "^3.5.39",
     "@vue/compiler-sfc": "^3.5.39",
     "@vue/shared": "^3.5.39",

@@ -6,7 +6,7 @@ import type {
   EventHandler,
   PublicEventType,
 } from "ark-of-atrahasis";
-import { watchEffect, onDispose, type WatchHandle } from "../reactivity.ts";
+import { onDispose, syncEffect, type WatchHandle } from "../reactivity/core.ts";
 export function on(
   el: SafeElement,
   type: PublicEventType,
@@ -16,7 +16,7 @@ export function on(
   onDispose(el.addEventListener(type, handler, options));
 }
 export function renderEffect(fn: () => void): WatchHandle {
-  return watchEffect(fn, { flush: "sync" });
+  return syncEffect(fn).handle();
 }
 
 export function setText(node: SafeTextNode, value: unknown): void {

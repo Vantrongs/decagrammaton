@@ -31,6 +31,11 @@ export function checkRefs() {
   const nestedValue: number = nested.value.value;
   // @ts-expect-error The nested ref is readonly through the outer view.
   nested.value.value = 2;
+  const protectedObject = readonly(signal({ inner: signal({ n: 1 }) }));
+  // @ts-expect-error Unwrapping a nested signal preserves deep readonly access.
+  protectedObject.value.inner.n = 2;
+  // @ts-expect-error peek exposes the same protected object.
+  protectedObject.peek().inner.n = 2;
   const doubled = computed(() => count.value * 2);
   // @ts-expect-error Getter-only computed values are readonly.
   doubled.value = 2;

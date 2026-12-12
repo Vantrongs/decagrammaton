@@ -4,7 +4,7 @@ import type {
   SafeTextNode,
   TreeOperations,
 } from "ark-of-atrahasis";
-import { createScope, getCurrentScope, type Scope } from "../reactivity.ts";
+import { createScope, drain, getCurrentScope, type Cleanup, type Scope } from "../reactivity/core.ts";
 import { withMountBatch } from "./lifecycle.ts";
 
 export type Node = SafeElement | SafeTextNode;
@@ -31,14 +31,16 @@ export function group(parts: Block[]): Block {
   };
 }
 
-const resources = new WeakMap<Scope, Scope>();
+const resources = new WeakMap<Scope, Cleanup[]>();
 export function mountFragment(
   build: () => Block,
   parentScope: Scope | null | undefined = getCurrentScope(),
 ): Fragment {
   const scope = createScope(parentScope ?? undefined);
-  // Sigrea unwinds cleanups in reverse order. Release DOM after setup hooks and effects.
-  resources.set(scope, createScope(scope));
+  // Register first so hooks and effects run while their DOM is still live.
+  const nodes: Cleanup[] = [];
+  resources.set(scope, nodes);
+  scope.addCleanup(() => drain(nodes));
   try {
     const block = withMountBatch(() => scope.run(build), parentScope === null);
     return {
@@ -76,10 +78,19 @@ export function place(
   before?: Node,
 ): Block {
   let previous: TreeOperations | undefined;
-  resources.get(getCurrentScope()!)!.addCleanup(() => {
-    node.dispose();
-    if (previous) releaseSelectOwner(node);
-  });
+  const scope = getCurrentScope()!;
+  function release() {
+    try {
+      node.dispose();
+    } finally {
+      if (previous) releaseSelectOwner(node);
+    }
+  }
+  if (scope.isDisposed) {
+    scope.addCleanup(release);
+    return group([]);
+  }
+  resources.get(scope)!.push(release);
   function move(target: TreeOperations, anchor?: Node) {
     if (anchor) target.insertBefore(node, anchor);
     else target.appendChild(node);

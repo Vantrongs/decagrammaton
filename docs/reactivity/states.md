@@ -2,7 +2,7 @@
 
 ## `signal`
 
-`signal` creates a reactive state container. Decagrammaton's reactivity is a thin re-export of [@sigrea/core](https://github.com/sigrea/core), so a signal exposes a `.value` property for reading and writing.
+`signal` creates a reactive state container. Use its `.value` property to read and write it.
 
 ```ts
 import { signal } from "decagrammaton";

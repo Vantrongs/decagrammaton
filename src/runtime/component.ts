@@ -1,5 +1,5 @@
 import type { SafeDocument, TreeOperations } from "ark-of-atrahasis";
-import { getCurrentScope } from "../reactivity.ts";
+import { getCurrentScope } from "../reactivity/core.ts";
 import { isRenderDisposed, isScopeDisposed } from "./lifecycle.ts";
 import { createContext, createProps, type PropsOptions } from "./context.ts";
 import {

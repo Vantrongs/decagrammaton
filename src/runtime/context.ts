@@ -1,5 +1,5 @@
 import { camelizeProp } from "../prop-name.ts";
-import { isSignal } from "../reactivity.ts";
+import { isSignal } from "../reactivity/core.ts";
 export function createContext(
   setupResult: Record<string, unknown>,
   props: Record<string, unknown> = {},

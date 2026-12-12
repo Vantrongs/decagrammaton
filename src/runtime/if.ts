@@ -1,6 +1,6 @@
 import { isScopeDisposed, watchStructure, withMountBatch } from "./lifecycle.ts";
 import type { TreeOperations } from "ark-of-atrahasis";
-import { getCurrentScope } from "../reactivity.ts";
+import { getCurrentScope } from "../reactivity/core.ts";
 import { getCurrentInstance, runWithInstance } from "./instance.ts";
 import {
   rollback,

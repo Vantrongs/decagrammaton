@@ -4,15 +4,7 @@ import * as reactivity from "../src/reactivity.ts";
 import { signal, computed, createScope, runWithScope } from "../src/reactivity.ts";
 import { renderEffect } from "../src/runtime/index.ts";
 
-// ── Slice 1: reactivity swap ─────────────────────────────────────────────────
-//
-// src/reactivity.ts is a thin re-export of @sigrea/core. The value it must hold
-// is that the exact surface decagrammaton depends on is wired — a sigrea upgrade
-// that drops/renames one of these is a build break we want caught here, not in a
-// downstream slice. So this is a surface + behaviour smoke, not a re-test of
-// sigrea internals.
-
-describe("reactivity re-export surface (slice 1)", () => {
+describe("public reactivity API", () => {
   test("the names decagrammaton relies on are all exported", () => {
     // Signals + scope + the two DOM-effect-adjacent primitives the runtime imports.
     for (const name of [
@@ -41,9 +33,6 @@ describe("reactivity re-export surface (slice 1)", () => {
   });
 
   test("renderEffect flushes SYNCHRONOUSLY (the recurring gotcha)", () => {
-    // sigrea's watchEffect defaults to flush:"pre" (async). renderEffect pins
-    // "sync" so DOM bindings land immediately — the invariant every DOM slice
-    // leans on. Prove it: a write is observed by the effect with NO await.
     const s = signal(0);
     const seen: number[] = [];
     const scope = createScope();
@@ -118,7 +107,7 @@ describe("counter e2e (slice 2)", () => {
   });
 });
 
-test("ref is a sigrea signal with an untracked peek and deeply reactive replacements", () => {
+test("ref is a signal with an untracked peek and deeply reactive replacements", () => {
   const box = reactivity.ref({ n: 1 });
   expect(reactivity.isSignal(box)).toBe(true);
   expect(reactivity.isReactive(box)).toBe(false);
@@ -218,4 +207,91 @@ test("watching an object ref tracks replacements and opts into nested changes", 
   expect(shallow).toEqual([3]);
   expect(deep).toEqual([2, 3]);
   scope.dispose();
+});
+
+test("computed failures propagate and recover through a chain of subscribers", () => {
+  const count = signal(1);
+  const valid = computed(() => {
+    if (count.value < 0) throw new Error("invalid count");
+    return count.value;
+  });
+  const doubled = computed(() => valid.value * 2);
+  const seen: number[] = [];
+  const stop = renderEffect(() => seen.push(doubled.value));
+  expect(() => { count.value = -1; }).toThrow("invalid count");
+  expect(() => doubled.peek()).toThrow("invalid count");
+  count.value = 2;
+  expect(seen).toEqual([2, 4]);
+  stop();
+});
+
+test("computed peek shares the cache without tracking the caller", () => {
+  const count = signal(0);
+  let reads = 0;
+  const derived = computed(() => { reads++; return count.value; });
+  const seen: number[] = [];
+  const stop = renderEffect(() => seen.push(derived.peek()));
+  expect(derived.value).toBe(0);
+  expect(reads).toBe(1);
+  count.value++;
+  expect(derived.peek()).toBe(1);
+  expect(seen).toEqual([0]);
+  stop();
+});
+
+test("readonly views protect frozen object properties with stable identities", () => {
+  const child = { n: 1 };
+  const view = reactivity.readonly(signal(Object.freeze({ child })));
+  expect(view.value.child).toBe(view.peek().child);
+  Reflect.set(view.value.child, "n", 2);
+  expect(child.n).toBe(1);
+  const seen: number[] = [];
+  const stop = renderEffect(() => seen.push(view.value.child.n));
+  reactivity.reactive(child).n++;
+  expect(seen).toEqual([1, 2]);
+  stop();
+});
+
+test("readonly protects objects unwrapped from nested signals", () => {
+  const inner = signal({ n: 1 });
+  const view = reactivity.readonly(signal({ inner }));
+  Reflect.set(view.value.inner, "n", 2);
+  Reflect.set(view.peek().inner, "n", 3);
+  expect(inner.value.n).toBe(1);
+  inner.value = { n: 4 };
+  expect(view.peek().inner.n).toBe(4);
+});
+
+test("reads after disposal inside a computed getter cannot reconnect subscriptions", () => {
+  const source = signal(0);
+  const scope = createScope();
+  scope.run(() => {
+    const value = computed(() => {
+      if (source.value) scope.dispose();
+      return source.value;
+    });
+    renderEffect(() => value.value);
+  });
+  source.value = 1;
+  expect(Reflect.get(source, "subs")).toBeUndefined();
+});
+
+test("frozen readonly arrays can be enumerated without revealing writable descriptors", () => {
+  const source = signal(Object.freeze([{ n: 1 }]));
+  const view = reactivity.readonly(source).value;
+  expect(Array.isArray(view)).toBe(true);
+  expect(Object.keys(view)).toEqual(["0"]);
+  expect(Object.getOwnPropertyDescriptor(view, "0")!.value).toBe(view[0]);
+  expect(view.length).toBe(1);
+});
+
+test("standalone computed peeks in a scope release their upstream subscriptions", () => {
+  const count = signal(0);
+  const doubled = computed(() => count.value * 2);
+  const scope = createScope();
+  expect(scope.run(() => doubled.peek())).toBe(0);
+  scope.dispose();
+  expect(Reflect.get(count, "subs")).toBeUndefined();
+  count.value = 2;
+  expect(doubled.value).toBe(4);
 });

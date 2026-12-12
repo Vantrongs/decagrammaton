@@ -22,5 +22,5 @@ features:
   - title: Declarative
     details: The UI is described in templates based on app states
   - title: Reactive
-    details: The reactivity system is based on signals (@sigrea/core)
+    details: Signals track dependencies and update DOM bindings synchronously.
 ---

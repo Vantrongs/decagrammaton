@@ -1,5 +1,5 @@
 import type { SafeDocument, SafeElement, SafeStyleSheet } from "ark-of-atrahasis";
-import { onDispose } from "../reactivity.ts";
+import { onDispose } from "../reactivity/core.ts";
 
 const sheets = new WeakMap<SafeDocument, Map<object, { sheet: SafeStyleSheet; count: number }>>();
 export function mountStyle(gui: SafeDocument, css: string, id: object) {

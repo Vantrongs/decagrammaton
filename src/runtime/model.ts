@@ -1,5 +1,5 @@
 import type { SafeSelectElement } from "ark-of-atrahasis";
-import { onDispose, watchEffect } from "../reactivity.ts";
+import { onDispose, syncEffect } from "../reactivity/core.ts";
 import { afterOptionChanges } from "./lifecycle.ts";
 
 export function toModelNumber(raw: string): string | number {
@@ -88,11 +88,11 @@ export function bindSelect(select: SafeSelectElement, read: () => unknown) {
   onDispose(() => {
     owner.apply = undefined;
   });
-  watchEffect(
-    () => {
-      value = String(read() ?? "");
+  syncEffect(
+    () => String(read() ?? ""),
+    next => {
+      value = next;
       owner.apply?.();
     },
-    { flush: "sync" },
   );
 }

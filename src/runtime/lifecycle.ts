@@ -1,11 +1,10 @@
 import {
-  watch,
-  untracked,
+  syncEffect,
   getCurrentScope,
   runWithScope,
   onDispose,
   type Scope,
-} from "../reactivity.ts";
+} from "../reactivity/core.ts";
 import { runWithInstance } from "./instance.ts";
 
 export function isScopeDisposed(scope: Scope | undefined): boolean {
@@ -93,7 +92,7 @@ export function watchStructure<T>(
   const scope = getCurrentScope();
   let active = false;
   let pending: { value: T } | undefined;
-  watch(
+  syncEffect(
     () => isScopeDisposed(scope) ? undefined : { value: read() },
     (snapshot) => {
       pending = snapshot;
@@ -103,13 +102,12 @@ export function watchStructure<T>(
         while (pending && !isScopeDisposed(scope)) {
           const { value } = pending;
           pending = undefined;
-          untracked(() => reconcile(value));
+          reconcile(value);
         }
       } finally {
         active = false;
         pending = undefined;
       }
     },
-    { immediate: true, flush: "sync" },
   );
 }

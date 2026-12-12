@@ -1,0 +1,205 @@
+import { expect, test } from "bun:test";
+import {
+  computed,
+  createScope,
+  nextTick,
+  reactive,
+  readonly,
+  ref,
+  signal,
+  watch,
+  watchEffect,
+} from "../src/reactivity.ts";
+
+test("sync effects run inline while pre and post jobs coalesce through nextTick", async () => {
+  const count = signal(0);
+  const scope = createScope();
+  const events: string[] = [];
+  scope.run(() => {
+    for (const flush of ["post", "sync", "pre"] as const)
+      watch(
+        count,
+        (n) => {
+          events.push(flush + n);
+        },
+        { flush },
+      );
+  });
+  count.value = 1;
+  count.value = 2;
+  expect(events).toEqual(["sync1", "sync2"]);
+  await nextTick(() => events.push("tick"));
+  expect(events).toEqual(["sync1", "sync2", "pre2", "post2", "tick"]);
+  count.value = 3;
+  scope.dispose();
+  await nextTick();
+  expect(events.at(-1)).toBe("sync3");
+});
+
+test("immediate multi-source callbacks can update their own source without losing old values", () => {
+  const count = signal(0);
+  const unrelated = signal(1);
+  const seen: unknown[] = [];
+  const stop = watch(
+    [count, () => count.value * 2],
+    (next, old, onCleanup) => {
+      seen.push([next, old]);
+      onCleanup(() => {
+        seen.push("cleanup");
+      });
+      if (next[0] === 0) count.value = unrelated.value;
+    },
+    { flush: "sync", immediate: true },
+  );
+  unrelated.value = 2;
+  count.value = 3;
+  stop();
+  expect(seen).toEqual([
+    [[0, 0], []],
+    "cleanup",
+    [
+      [1, 2],
+      [0, 0],
+    ],
+    "cleanup",
+    [
+      [3, 6],
+      [1, 2],
+    ],
+    "cleanup",
+  ]);
+});
+
+test("a paused watcher resumes once and stale async cleanups run immediately", async () => {
+  const count = signal(0);
+  const seen: number[] = [];
+  const handle = watchEffect(
+    async () => {
+      const n = count.value;
+      seen.push(n);
+      return () => {
+        seen.push(~n);
+      };
+    },
+    { flush: "sync" },
+  );
+  handle.pause();
+  count.value++;
+  count.value++;
+  handle.resume();
+  await nextTick();
+  handle.stop();
+  expect(seen).toEqual([0, 2, -1, -3]);
+});
+
+test("a computed filters equivalent results and switches dependencies", () => {
+  const a = signal(1),
+    b = signal(3),
+    select = signal(true);
+  const parity = computed(() => (select.value ? a : b).value % 2);
+  const seen: number[] = [];
+  const stop = watchEffect(
+    () => {
+      seen.push(parity.value);
+    },
+    { flush: "sync" },
+  );
+  select.value = false;
+  a.value++;
+  b.value++;
+  expect(seen).toEqual([1, 0]);
+  stop();
+});
+
+test("numeric depth visits shared objects at their shallowest depth and terminates on cycles", () => {
+  const shared = { n: 1 };
+  const root = reactive<{
+    child: { shared: typeof shared; n: number };
+    shared: typeof shared;
+    self?: unknown;
+  }>({
+    child: { shared, n: 1 },
+    shared,
+  });
+  root.self = root;
+  const seen: number[] = [];
+  const stop = watch(
+    root,
+    (value) => {
+      seen.push(value.shared.n);
+    },
+    { deep: 1, flush: "sync" },
+  );
+  root.shared.n++;
+  root.child.shared = { n: 3 };
+  root.child.shared.n++;
+  expect(seen).toEqual([2, 2]);
+  stop();
+});
+
+test("readonly collections track keys, iteration and unwrapped values", () => {
+  const state = ref(new Map([["a", signal({ n: 1 })]]));
+  const view = readonly(state);
+  const seen: number[][] = [],
+    keys: string[][] = [];
+  const scope = createScope();
+  scope.run(() => {
+    watchEffect(
+      () => {
+        seen.push(Array.from(view.value.values(), (item) => item.n));
+      },
+      { flush: "sync" },
+    );
+    watchEffect(
+      () => {
+        keys.push([...view.value.keys()]);
+      },
+      { flush: "sync" },
+    );
+  });
+  Reflect.set(view.value.get("a")!, "n", 42);
+  state.value.set("a", signal({ n: 2 }));
+  state.value.set("b", signal({ n: 3 }));
+  state.value.clear();
+  expect(keys).toEqual([["a"], ["a", "b"], []]);
+  expect(seen).toEqual([[1], [2], [2, 3], []]);
+  scope.dispose();
+});
+
+test("array mutations publish a single complete snapshot, including length truncation", () => {
+  const rows = reactive([1, 2, 3]);
+  const snapshots: number[][] = [];
+  const stop = watch(
+    rows,
+    () => {
+      snapshots.push([...rows]);
+    },
+    { flush: "sync" },
+  );
+  rows.reverse();
+  rows.splice(1, 1, 4, 5);
+  rows.length = 1;
+  expect(snapshots).toEqual([[3, 2, 1], [3, 4, 5, 1], [3]]);
+  stop();
+});
+
+test("resume during a callback waits for the current callback to finish", () => {
+  const source = signal(0);
+  const seen: string[] = [];
+  const handle = watch(
+    source,
+    (n) => {
+      seen.push("start" + n);
+      if (n === 1) {
+        handle.pause();
+        source.value++;
+        handle.resume();
+      }
+      seen.push("end" + n);
+    },
+    { flush: "sync" },
+  );
+  source.value++;
+  expect(seen).toEqual(["start1", "end1", "start2", "end2"]);
+  handle();
+});

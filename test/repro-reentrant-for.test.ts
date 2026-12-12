@@ -125,3 +125,33 @@ for (const phase of ["setup", "unmount"]) {
     expect(app.childNodes.length).toBe(0);
   });
 }
+
+test("disposing lists unlinks their computed chains from a long-lived source", () => {
+  const rows = signal([1]);
+  const { gui } = freshApp();
+  const render = compileRender('<i v-for="row in items" :key="row">{{ row }}</i>');
+  const stops = Array.from({ length: 5 }, () => createApp({
+    setup: () => ({ items: computed(() => rows.value) }), render,
+  }).mount(gui));
+  expect(Reflect.get(rows, "subs")).toBeDefined();
+  for (const stop of stops) stop();
+  expect(Reflect.get(rows, "subs")).toBeUndefined();
+  expect(Reflect.get(rows, "subsTail")).toBeUndefined();
+});
+
+test("a keyed replacement evaluates each key once and recovers after duplicate keys", () => {
+  const rows = signal([1, 2, 3]);
+  const { gui, app } = freshApp();
+  const keys: number[] = [];
+  const stop = createApp({
+    setup: () => ({ rows, keyOf(id: number) { keys.push(id); return id; } }),
+    render: compileRender('<i v-for="row in rows" :key="keyOf(row)">{{ row }}</i>'),
+  }).mount(gui);
+  keys.length = 0;
+  rows.value = [3, 2, 4];
+  expect(keys).toEqual([3, 2, 4]);
+  expect(() => { rows.value = [3, 3]; }).toThrow("duplicate key");
+  rows.value = [5];
+  expect(app.textContent).toBe("5");
+  stop();
+});

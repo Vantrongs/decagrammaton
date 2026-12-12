@@ -1,5 +1,5 @@
 import type { TreeOperations } from "ark-of-atrahasis";
-import { getCurrentScope, signal } from "../reactivity.ts";
+import { getCurrentScope, signal } from "../reactivity/core.ts";
 import { getCurrentInstance, runWithInstance } from "./instance.ts";
 import {
   rollback,

@@ -27,7 +27,7 @@ When `watchEffect(fn)` is called:
 3. When a dependency changes, `fn` runs again.
 4. It returns a **stop handle** — call it to dispose the effect and clean up subscriptions.
 
-The callback can register cleanup that runs before each re-run and on stop. (`watchEffect` follows [@sigrea/core](https://github.com/sigrea/core)'s API, which mirrors Vue's `watchEffect`.)
+The callback can register cleanup that runs before each re-run and on stop.
 
 ### Stopping effects
 
@@ -64,9 +64,9 @@ Use `watch` when you need the previous value or want to react to one explicit so
 
 ## Lifecycle & scope helpers
 
-Decagrammaton provides Vue-named lifecycle hooks and re-exports the sigrea scope helpers. Each component instance owns a scope, so effects registered during setup are disposed automatically when the component unmounts:
+Each component instance owns a scope, so effects registered during setup are disposed automatically when the component unmounts:
 
-- `onMounted(fn)` / `onUnmounted(fn)` — run after the component's nodes are in the DOM / when it tears down. `onMounted` fires child-before-parent (Vue order). These are decagrammaton's own hooks, not sigrea's `onMount`/`onUnmount` (which require a molecule and are not exported).
+- `onMounted(fn)` / `onUnmounted(fn)` — run after the component's nodes are in the DOM / when it tears down. `onMounted` fires child-before-parent (Vue order).
 - `onDispose(fn)` (aliased `onScopeDispose`) — register teardown on the current reactive scope.
 - `nextTick()` — await the next reactivity flush.
 - `getCurrentScope`, `createScope`, `runWithScope`, `disposeScope`, `Scope` — lower-level scope control.
