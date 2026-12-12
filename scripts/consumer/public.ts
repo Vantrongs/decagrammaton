@@ -36,9 +36,6 @@ export function checkRefs() {
   protectedObject.value.inner.n = 2;
   // @ts-expect-error peek exposes the same protected object.
   protectedObject.peek().inner.n = 2;
-  const bytes = readonly(signal({ b: signal(new Uint8Array([5])) }));
-  // @ts-expect-error Readonly access through a nested signal also protects indexed elements.
-  bytes.value.b[0] = 9;
   const doubled = computed(() => count.value * 2);
   // @ts-expect-error Getter-only computed values are readonly.
   doubled.value = 2;

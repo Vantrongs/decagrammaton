@@ -277,3 +277,94 @@ test("non-finite watch depth traverses cyclic objects once", () => {
     expect(calls).toBe(1);
   }
 });
+
+test("queued effects skip cleanup for reverted writes even with a synchronous reader", async () => {
+  for (const sync of [false, true]) {
+    const source = signal(0);
+    const scope = createScope();
+    const events: string[] = [];
+    scope.run(() => {
+      for (const flush of ["pre", "post"] as const) {
+        watchEffect(() => {
+          events.push(flush + source.value);
+          return () => { events.push("clean " + flush); };
+        }, { flush });
+      }
+      if (sync) {
+        const doubled = computed(() => source.value * 2);
+        watchEffect(() => { events.push("sync" + doubled.value); }, { flush: "sync" });
+      }
+    });
+    source.value = 1;
+    source.value = 0;
+    await nextTick();
+    expect(events).toEqual(sync ? ["pre0", "post0", "sync0", "sync2", "sync0"] : ["pre0", "post0"]);
+    events.length = 0;
+    source.value = 1;
+    source.value = 2;
+    await nextTick();
+    expect(events).toEqual([...(sync ? ["sync2", "sync4"] : []), "clean pre", "pre2", "clean post", "post2"]);
+    scope.dispose();
+  }
+});
+
+test("sync watch only commits values delivered after cleanup", () => {
+  for (const action of ["write", "throw"]) {
+    const source = signal(0);
+    const seen: number[][] = [];
+    const stop = watch(source, (n, old, register) => {
+      seen.push([n, old]);
+      if (n === 1) register(() => {
+        if (action === "throw") throw new Error("cleanup");
+        source.value = 3;
+      });
+    }, { flush: "sync" });
+    source.value = 1;
+    if (action === "throw") {
+      expect(() => { source.value = 2; }).toThrow("cleanup");
+      source.value = 3;
+    } else source.value = 2;
+    source.value = 4;
+    stop();
+    expect(seen).toEqual([[1, 0], [3, 1], [4, 3]]);
+  }
+});
+
+test("nested weak and non-enumerable writes respect the traversal boundary", () => {
+  const key = {};
+  const root = reactive({
+    map: new WeakMap([[key, 1]]),
+    obj: Object.defineProperty({ x: 1 }, "x", { enumerable: false }),
+  });
+  const seen: (number | boolean | undefined)[] = [];
+  const scope = createScope();
+  scope.run(() => {
+    for (const deep of [undefined, false, 0, 1])
+      watch(root, () => { seen.push(deep); }, { deep, flush: "sync" });
+  });
+  root.map.set(key, 2);
+  root.obj.x = 2;
+  expect(seen).toEqual([undefined, 1, undefined, 1]);
+  root.obj = { x: 3 };
+  expect(seen.slice(4)).toEqual([undefined, false, 0, 1]);
+  scope.dispose();
+});
+
+test("queued effects deliver failures and recovery to the same value", async () => {
+  const valid = signal(true);
+  const read = () => {
+    if (!valid.value) throw new Error("invalid");
+    return 1;
+  };
+  const state = computed(read);
+  for (const get of [read, () => state.value]) {
+    const seen: number[] = [];
+    const stop = watchEffect(() => { seen.push(get()); });
+    valid.value = false;
+    await expect(nextTick()).rejects.toThrow("invalid");
+    valid.value = true;
+    await nextTick();
+    stop();
+    expect(seen).toEqual([1, 1]);
+  }
+});

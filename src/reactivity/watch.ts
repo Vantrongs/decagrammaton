@@ -2,6 +2,7 @@ import {
   drain,
   EffectNode,
   isSignal,
+  toValue,
   untracked,
   type Cleanup,
   type ComputedNode,
@@ -91,12 +92,12 @@ export function nextTick<T>(fn?: () => T) {
   return (pending ?? Promise.resolve()).then(fn);
 }
 
-function traverse(value: unknown, depth: number, direct = false, seen = new Map<object, number>()) {
+function traverse(value: unknown, depth: number, seen = new Map<object, number>()) {
   if (depth <= 0 || isRaw(value) || !value || typeof value !== "object" || (seen.get(value) ?? 0) >= depth)
     return;
-  if (trackTraversal(value, direct)) return;
+  if (!trackTraversal(value)) return;
   seen.set(value, depth);
-  const visit = (child: unknown) => traverse(child, depth - 1, false, seen);
+  const visit = (child: unknown) => traverse(child, depth - 1, seen);
   if (isSignal(value)) visit(value.value);
   else if (value instanceof Map)
     value.forEach((v, k) => {
@@ -113,18 +114,12 @@ function traverse(value: unknown, depth: number, direct = false, seen = new Map<
 
 function read(source: unknown, deep?: boolean | number) {
   const direct = isDeepSignal(source);
-  const value = direct
-    ? source
-    : isSignal(source)
-      ? source.value
-      : typeof source === "function"
-        ? source()
-        : source;
+  const value = direct ? source : toValue(source);
   // Numeric depth starts at the source's own properties (depth zero).
   if (typeof deep === "number")
-    traverse(value, Number.isFinite(deep) ? Math.max(0, deep) + 1 : Infinity, direct);
-  else if (deep ?? direct) traverse(value, Infinity, direct);
-  else if (deep === false) traverse(value, 1, direct);
+    traverse(value, Number.isFinite(deep) ? Math.max(0, deep) + 1 : Infinity);
+  else if (deep ?? direct) traverse(value, Infinity);
+  else if (deep === false) traverse(value, 1);
   return value;
 }
 
@@ -207,8 +202,10 @@ export function watch(
     const old = previous;
     const first = initial;
     initial = false;
-    previous = value;
-    if (!callback || (first && !options.immediate)) return;
+    if (!callback || (first && !options.immediate)) {
+      previous = value;
+      return;
+    }
     const nested = options.deep !== undefined && options.deep !== false && value && typeof value === "object";
     if (!first && !direct && !nested) {
       const same =
@@ -217,7 +214,9 @@ export function watch(
           : Object.is(value, old);
       if (same) return;
     }
-    if (clear()) invoke((onCleanup) => callback(value, old, onCleanup));
+    if (!clear()) return;
+    previous = value;
+    invoke((onCleanup) => callback(value, old, onCleanup));
   }
   return new EffectNode(getter, deliver, {
     ...options,

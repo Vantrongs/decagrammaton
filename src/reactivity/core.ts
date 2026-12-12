@@ -129,6 +129,10 @@ export type DebuggerHook = (event: {
 
 let active: ReactiveNode | undefined;
 let cycle = 0;
+let epoch = 0;
+export function invalidate() {
+  epoch++;
+}
 const paused: (ReactiveNode | undefined)[] = [];
 export function pauseTracking() {
   paused.push(active);
@@ -151,8 +155,10 @@ const queue: EffectNode[] = [];
 let cursor = 0;
 let batching = 0;
 const graph = system.createReactiveSystem({
-  // checkDirty can unwind through links removed by a getter disposing its scope.
-  update: (node) => !!node.subs && (node as ComputedNode).update(),
+  update(node) {
+    // checkDirty can unwind through links removed by a getter disposing its scope.
+    return node instanceof SignalNode ? node.update() : !!node.subs && (node as ComputedNode).update();
+  },
   notify(node) {
     node.flags &= ~F.Watching;
     queue.push(node as EffectNode);
@@ -206,31 +212,43 @@ export class Dependency implements ReactiveNode {
   trigger() {
     if (!this.subs) return;
     graph.propagate(this.subs, !!active);
-    graph.shallowPropagate(this.subs);
+    // Signals defer the equality check until their pending value is read.
+    if (!(this.flags & F.Dirty)) graph.shallowPropagate(this.subs);
     if (!batching) flush();
   }
 }
 
 class SignalNode<T> extends Dependency {
-  private current: T;
+  currentValue: T;
+  private pendingValue: T;
   constructor(value: T) {
     super();
-    this.current = value;
+    this.currentValue = this.pendingValue = value;
   }
   get __v_isSignal() {
     return true;
   }
   get value() {
+    const value = this.peek();
     this.track();
-    return this.current;
+    return value;
   }
   set value(next: T) {
-    if (Object.is(this.current, next)) return;
-    this.current = next;
+    if (Object.is(this.pendingValue, next)) return;
+    this.pendingValue = next;
+    invalidate();
+    this.flags = F.Mutable | F.Dirty;
     this.trigger();
   }
+  update() {
+    const changed = !Object.is(this.currentValue, this.pendingValue);
+    this.currentValue = this.pendingValue;
+    this.flags = F.Mutable;
+    return changed;
+  }
   peek() {
-    return this.current;
+    if (this.flags & F.Dirty && this.update() && this.subs) graph.shallowPropagate(this.subs);
+    return this.currentValue;
   }
 }
 
@@ -281,8 +299,8 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
   private readonly setter?: (next: T) => void;
   currentValue: T | undefined;
   private failure?: { error: unknown };
-  private readonly ownerScope = currentScope;
-  private detach?: () => void;
+  private evaluating = false;
+  private epoch = -1;
 
   constructor(source: (() => T) | Writable<T>) {
     this.getter = typeof source === "function" ? source : source.get;
@@ -290,8 +308,8 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
   }
 
   disconnect() {
-    this.detach?.();
-    this.detach = undefined;
+    // A queued reader may stop before validating a pending change.
+    this.epoch = this.flags & (F.Pending | F.Dirty) ? -1 : epoch;
     this.flags = F.Mutable | F.Dirty;
     this.depsTail = undefined;
     purge(this);
@@ -300,8 +318,9 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
   update(): boolean {
     // Let checkDirty finish the entire chain. Rethrow only after linking the
     // reader so a later valid input can invalidate every failed computation.
+    this.evaluating = true;
     try {
-      const next = collect(this, F.Mutable, this.getter);
+      const next = this.subs ? collect(this, F.Mutable, this.getter) : untracked(this.getter);
       const changed = !!this.failure || !Object.is(next, this.currentValue);
       this.failure = undefined;
       this.currentValue = next;
@@ -309,30 +328,24 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
     } catch (error) {
       this.failure = { error };
       return true;
+    } finally {
+      this.evaluating = false;
+      if (!this.subs && this.deps) this.disconnect();
+      this.epoch = epoch;
     }
   }
 
   get(): T {
+    if (this.evaluating) {
+      if (this.epoch < 0 || this.failure) throw new Error("Computed value accessed before initialization.");
+      return this.currentValue!;
+    }
     const reader = subscriber();
     if (reader) graph.link(this, reader, cycle);
-    if (dirty(this)) {
+    if (this.subs ? dirty(this) : this.epoch !== epoch) {
       if (this.update() && this.subs) graph.shallowPropagate(this.subs);
     }
-    // A standalone read has no downstream link to unlink on disposal.
-    if (!this.subs && this.deps && !this.detach) {
-      const scope = this.ownerScope ?? currentScope;
-      if (scope?.isDisposed) this.disconnect();
-      else if (scope) {
-        this.detach = scope.addCleanup(() => {
-          this.detach = undefined;
-          if (!this.subs) this.disconnect();
-        });
-      }
-    }
-    if (this.failure) {
-      if (!this.deps) this.flags |= F.Dirty;
-      throw this.failure.error;
-    }
+    if (this.failure) throw this.failure.error;
     return this.currentValue!;
   }
   get value() {
@@ -362,6 +375,16 @@ interface EffectOptions {
   stop?: () => void;
   onTrack?: DebuggerHook;
   onTrigger?: DebuggerHook;
+}
+
+// Synchronous reads can commit intermediate writes before a watchEffect runs.
+// Only direct signals can be compared without evaluating user getters.
+type ValueLink = Link & { observed?: unknown };
+function reverted(link: ValueLink) {
+  for (let edge: ValueLink | undefined = link; edge; edge = edge.nextDep) {
+    if (!(edge.dep instanceof SignalNode) || !Object.is(edge.dep.peek(), edge.observed)) return false;
+  }
+  return true;
 }
 
 export class EffectNode<T = unknown> implements ReactiveNode {
@@ -394,8 +417,9 @@ export class EffectNode<T = unknown> implements ReactiveNode {
     const previous = currentScope;
     currentScope = this.ownerScope;
     this.running++;
+    const queuedEffect = this.options?.enqueue && this.options.before;
     try {
-      if (!dirty(this)) {
+      if (!dirty(this) || (queuedEffect && this.deps && reverted(this.deps))) {
         if (this.deps) this.flags = F.Watching;
         return;
       }
@@ -412,6 +436,10 @@ export class EffectNode<T = unknown> implements ReactiveNode {
       const value = collect(this, F.Watching, this.read);
       if (this.after && this.flags) untracked(() => this.after!(value));
     } finally {
+      if (queuedEffect) {
+        for (let edge: ValueLink | undefined = this.deps; edge && edge.dep instanceof SignalNode; edge = edge.nextDep)
+          edge.observed = edge.dep.currentValue;
+      }
       currentScope = previous;
       if (!--this.running && this.resumePending) this.resume();
     }

@@ -10,8 +10,8 @@ const bundle = await Bun.file("dist/fixture.js").text();
 lockdown();
 const gui = createSafeDocument(root as unknown as Element, { allowStylesheet: true });
 const guest = new Compartment({ gui });
-const mount = guest.evaluate(bundle + "\nfixture.checkViews(); (position => fixture.mount(gui, position))");
-console.log("PASS fixed properties and readonly typed arrays");
+const [methods, mount] = guest.evaluate(bundle + "\n[fixture.checkViews(), position => fixture.mount(gui, position)]");
+console.log("PASS fixed properties, readonly storage and collection keys", ...methods);
 const empty = () => {
   assert.deepEqual([...root.childNodes], [sentinel]);
   assert.equal(document.head.querySelectorAll("style").length, 0);

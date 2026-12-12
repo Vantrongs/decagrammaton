@@ -404,78 +404,230 @@ test("fixed properties read exactly and reject signal writes even after proxy cr
   expect(x.value).toBe("a");
 });
 
-test("typed array writes update indexed readers across views and publish complete mutations", () => {
-  const raw = new Uint8Array([5, 2, 1]);
-  const state = reactivity.deepSignal({ raw });
-  const view = reactivity.readonlyDeepSignal({ raw });
-  const seen: number[] = [];
-  const stop = renderEffect(() => seen.push(view.raw[0]));
-  const bytes = state.raw;
-  expect(bytes.buffer).toBe(raw.buffer);
-  expect(bytes.length).toBe(3);
-  bytes[0] = 6;
-  bytes[1] = 4;
-  bytes[0] = 262;
-  bytes.subarray(0, 1)[0] = 7;
-  expect(seen).toEqual([5, 6, 7]);
-  const snapshots: number[][] = [];
-  const unwatch = reactivity.watch(bytes, () => { snapshots.push([...bytes]); }, { flush: "sync" });
-  bytes.set([8, 3]);
-  expect(bytes.fill(2, 0, 1)).toBe(bytes);
-  bytes.copyWithin(0, 1);
-  bytes.reverse();
-  bytes.sort((a, b) => b - a);
-  expect(snapshots).toEqual([[8, 3, 1], [2, 3, 1], [3, 1, 1], [1, 1, 3], [3, 1, 1]]);
-  unwatch();
+test("standalone computed reads cache values and errors without ever retaining links", () => {
+  const count = signal(0);
+  const state = reactivity.reactive({ n: 1 });
+  let calls = 0;
+  const derived = computed(() => {
+    calls++;
+    if (count.value < 0) throw new Error("negative");
+    return state.n + count.value;
+  });
+  const read = () => {
+    expect(derived.peek()).toBe(1);
+    expect(Reflect.get(count, "subs")).toBeUndefined();
+    expect(Reflect.get(count, "subsTail")).toBeUndefined();
+  };
+  const scope = createScope();
+  scope.run(() => {
+    reactivity.onDispose(read);
+    reactivity.watchEffect(() => read);
+    reactivity.watch(count, () => read, { immediate: true });
+  });
+  scope.dispose();
+  read();
+  expect(calls).toBe(1);
+  state.n++;
+  expect(derived.value).toBe(2);
+  count.value = -1;
+  expect(() => derived.peek()).toThrow("negative");
+  expect(() => derived.value).toThrow("negative");
+  expect(calls).toBe(3);
+  count.value = 0;
+  const stop = reactivity.watchEffect(() => { derived.value; });
   stop();
+  expect(derived.peek()).toBe(2);
+  expect(calls).toBe(4);
+  const cancel = reactivity.watchEffect(() => { derived.value; });
+  count.value = 1;
+  cancel();
+  expect(derived.peek()).toBe(3);
 });
 
-test("overlapping typed arrays track the bytes each element covers", () => {
-  const raw = new Uint8Array(4);
-  const words = reactivity.deepSignal(new Uint16Array(raw.buffer));
-  const bytes = reactivity.deepSignal(raw);
-  const seen: number[] = [];
-  const stop = renderEffect(() => seen.push(words[0]));
-  bytes[2] = 1;
-  Object.defineProperty(bytes, "1", { value: 1 });
-  expect(seen).toEqual([0, words[0]]);
-  expect(words[0]).not.toBe(0);
-  stop();
-});
-
-test("readonly typed arrays block indexed, method, callback and backing buffer writes", () => {
-  const raw = new Uint8Array([5, 4]);
-  for (const view of [
-    reactivity.readonlyDeepSignal({ raw }).raw,
-    reactivity.readonly(signal({ raw: signal(raw) })).value.raw,
-  ]) {
-    expect(Reflect.set(view, "0", 9)).toBe(false);
-    expect(Reflect.set(view.subarray(0), "0", 9)).toBe(false);
-    expect(Reflect.set(view.valueOf(), "0", 9)).toBe(false);
-    view.forEach((_, i, array) => { expect(Reflect.set(array, i, 9)).toBe(false); });
-    new Uint8Array(view.buffer)[0] = 9;
-    for (const mutate of [
-      () => view.set([9]), () => view.fill(9), () => view.copyWithin(0, 1),
-      () => view.reverse(), () => view.sort(),
-    ]) expect(mutate).toThrow(TypeError);
-    expect([...raw]).toEqual([5, 4]);
+test("reentrant first computed reads throw without self-links and recover on change", () => {
+  for (const viaWatch of [false, true]) {
+    const source = signal(0);
+    const trigger = signal(0);
+    const derived: reactivity.ComputedRef<number> = computed(() => {
+      if (source.value === 0) {
+        if (!viaWatch) return derived.value;
+        trigger.value = 1;
+      }
+      return source.value;
+    });
+    const stop = reactivity.watch(trigger, () => { derived.value; }, { flush: "sync" });
+    expect(() => renderEffect(() => derived.value)).toThrow("Computed value accessed before initialization.");
+    stop();
+    expect(derived.subs).toBeUndefined();
+    expect(derived.deps).toBeUndefined();
+    source.value = 2;
+    expect(derived.value).toBe(2);
   }
 });
 
-test("DataView and ArrayBuffer methods use their native receiver without exposing readonly storage", () => {
-  const bytes = new Uint8Array([5, 4]);
-  const raw = { data: new DataView(bytes.buffer), buffer: bytes.buffer };
-  const state = reactivity.deepSignal(raw);
-  const view = reactivity.readonlyDeepSignal(raw);
-  const seen: number[] = [];
-  const stop = renderEffect(() => seen.push(view.data.getUint8(0)));
-  state.data.setUint8(0, 6);
-  expect(seen).toEqual([5, 6]);
-  expect(() => view.data.setUint8(0, 9)).toThrow(TypeError);
-  new Uint8Array(view.data.buffer)[0] = 9;
-  expect(view.buffer.byteLength).toBe(2);
-  expect(new Uint8Array(view.buffer.slice(0))[0]).toBe(6);
-  expect(() => Reflect.get(view.buffer, "transfer")()).toThrow(TypeError);
-  expect([...bytes]).toEqual([6, 4]);
+test("deep and readonly observation leave native and private slots intact", () => {
+  class Counter extends Map {
+    #count = 1;
+    get count() { return this.#count; }
+  }
+  const counter = new Counter();
+  const buffer = new ArrayBuffer(4);
+  const values = [counter, new (class {})(), new Date(), /x/, new Uint8Array(buffer), buffer, new DataView(buffer),
+    new SharedArrayBuffer(4), Promise.resolve(1), new Error()];
+  for (const value of values) {
+    expect(reactivity.reactive({ value }).value).toBe(value);
+    expect(reactivity.readonlyDeepSignal({ value }).value).toBe(value);
+  }
+  expect(Reflect.get(reactivity.reactive(counter), "count")).toBe(1);
+  expect(reactivity.isReactive(reactivity.reactive(Object.create(null)))).toBe(true);
+});
+
+test("mutable storage retains readonly and shallow views on all write paths", () => {
+  const view = reactivity.readonly({ n: 1 });
+  const state = reactivity.reactive({
+    child: { n: 0 }, list: [{ n: 0 }], map: new Map(), weak: new WeakMap(), set: new Set(),
+  });
+  state.child = view;
+  Object.defineProperty(state, "defined", { value: view, writable: true, configurable: true });
+  state.list.push(view);
+  state.list.fill(view);
+  state.list.splice(0, 1, view);
+  state.map.set(view, view);
+  state.weak.set(view, view);
+  state.set.add(view);
+  for (const child of [state.child, Reflect.get(state, "defined"), ...state.list,
+    ...state.map.keys(), state.map.get(view), state.weak.get(view), ...state.set]) {
+    expect(child).toBe(view);
+    expect(Reflect.set(child, "n", 2)).toBe(false);
+  }
+  const shallow = reactivity.shallowReactive({ n: 1 });
+  state.child = shallow;
+  expect(state.child).toBe(shallow);
+});
+
+test("fixed definitions preserve proxy identity and reject invalid redefinitions atomically", () => {
+  for (const flags of [{}, { configurable: false, writable: false }]) {
+    const child = reactivity.reactive({ n: 1 });
+    const state = reactivity.reactive({});
+    const seen: string[][] = [];
+    const stop = renderEffect(() => seen.push(Object.keys(state)));
+    const desc = { ...flags, value: child, enumerable: true };
+    Object.defineProperty(state, "child", desc);
+    expect(Reflect.get(state, "child")).toBe(child);
+    expect(desc.value).toBe(child);
+    expect(Reflect.defineProperty(state, "child", { value: {} })).toBe(false);
+    expect(Object.getOwnPropertyDescriptor(state, "child")!.value).toBe(child);
+    expect(seen).toEqual([[], ["child"]]);
+    stop();
+  }
+});
+
+test("readonly descriptors protect signals without evaluating or subscribing to them", () => {
+  const label = computed(() => { throw new Error("getter"); });
+  const view = reactivity.readonlyDeepSignal({ label });
+  expect(Object.keys(view)).toEqual(["label"]);
+  expect(Object.getOwnPropertyDescriptor(view, "label")!.value).toBe(reactivity.readonly(label));
+  const inner = signal(0);
+  const state = reactivity.reactive({ inner });
+  const keys: string[][] = [];
+  const stop = renderEffect(() => keys.push(Object.keys(reactivity.readonly(state))));
+  inner.value++;
+  Reflect.set(state, "other", true);
+  expect(keys).toEqual([["inner"], ["inner", "other"]]);
+  stop();
+});
+
+test("collection keys round-trip through each iterator and callback without unboxing signals", () => {
+  const raw = { n: 1 };
+  const views = [raw, reactivity.reactive(raw), reactivity.readonly(raw)];
+  for (const key of [...views, signal(1)]) {
+    const aliases = reactivity.isSignal(key) ? [key] : views;
+    const map = reactivity.reactive(new Map<object, number>([[key, 5]]));
+    const set = reactivity.reactive(new Set<object>([key]));
+    const weak = reactivity.reactive(new WeakMap<object, number>([[key, 5]]));
+    const weakSet = reactivity.reactive(new WeakSet<object>([key]));
+    for (const alias of aliases) {
+      expect(weak.get(alias)).toBe(5);
+      expect(weakSet.has(alias)).toBe(true);
+    }
+    for (const view of [map, reactivity.readonlyDeepSignal(map)]) {
+      const keys = [...aliases, ...view.keys(), ...Array.from(view.entries(), ([k]) => k), ...[...view].map(([k]) => k)];
+      view.forEach((_, k) => keys.push(k));
+      for (const k of keys) {
+        if (reactivity.isSignal(key)) expect(k).toBe(key);
+        expect(view.has(k)).toBe(true);
+        expect(view.get(k)).toBe(5);
+      }
+    }
+    for (const view of [set, reactivity.readonlyDeepSignal(set)]) {
+      const keys = [...aliases, ...view, ...view.keys(), ...view.values(), ...Array.from(view.entries()).flat()];
+      view.forEach((v, k) => keys.push(v, k));
+      for (const k of keys) {
+        if (reactivity.isSignal(key)) expect(k).toBe(key);
+        expect(view.has(k)).toBe(true);
+      }
+    }
+    const lockedMap = reactivity.readonlyDeepSignal(map);
+    const lockedSet = reactivity.readonlyDeepSignal(set);
+    const [alias] = lockedMap.keys();
+    expect(Reflect.get(lockedMap, "delete")(alias)).toBe(false);
+    expect(Reflect.get(lockedSet, "delete")(alias)).toBe(false);
+    expect(map.delete(alias)).toBe(true);
+    expect(set.delete(alias)).toBe(true);
+    expect(weak.delete(alias)).toBe(true);
+    expect(weakSet.delete(alias)).toBe(true);
+  }
+});
+
+test("map insertion methods preserve existing values, wrap new ones and notify on insertion", () => {
+  for (const target of [new Map(), new WeakMap()]) {
+    const map = reactivity.reactive(target);
+    const view = reactivity.readonlyDeepSignal(target);
+    for (const name of ["getOrInsert", "getOrInsertComputed"]) {
+      if (!(name in target)) continue;
+      const key = reactivity.reactive({});
+      const value = { n: 1 };
+      const arg = name === "getOrInsert" ? value : (k: object) => { expect(k).toBe(key); return value; };
+      const seen: unknown[] = [];
+      const stop = renderEffect(() => seen.push(view.get(reactivity.toRaw(key))));
+      expect(() => Reflect.get(view, name)!(key, arg)).toThrow(TypeError);
+      expect(map.has(key)).toBe(false);
+      const insert = Reflect.get(map, name)!;
+      expect(insert(key, arg)).toBe(reactivity.reactive(value));
+      expect(insert(key, () => { throw new Error("already present"); })).toBe(map.get(key));
+      expect(seen).toEqual([undefined, reactivity.readonly(value)]);
+      stop();
+    }
+  }
+});
+
+test("set operations use native semantics and react to iteration changes", () => {
+  for (const name of ["union", "intersection", "difference", "symmetricDifference",
+    "isSubsetOf", "isSupersetOf", "isDisjointFrom"]) {
+    if (!(name in Set.prototype)) continue;
+    const target = new Set([1, 2]);
+    const other = new Set([2, 3]);
+    const set = reactivity.reactive(target);
+    const view = reactivity.readonlyDeepSignal(target);
+    const expected = () => Reflect.get(target, name).call(target, other);
+    const seen: unknown[] = [];
+    const before = expected();
+    const stop = renderEffect(() => seen.push(Reflect.get(view, name)(other)));
+    set.add(3);
+    expect(seen).toEqual([before, expected()]);
+    expect(Reflect.get(set, name)(other)).toEqual(expected());
+    stop();
+  }
+});
+
+test("set operations match wrapped object keys and track both operands", () => {
+  if (!("intersection" in Set.prototype)) return;
+  const key = {};
+  const left = reactivity.reactive(new Set([key, {}]));
+  const right = reactivity.reactive(new Set([key]));
+  const sizes: number[] = [];
+  const stop = renderEffect(() => sizes.push(Reflect.get(left, "intersection")(right).size));
+  right.clear();
+  expect(sizes).toEqual([1, 0]);
   stop();
 });
