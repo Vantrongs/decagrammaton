@@ -1,5 +1,5 @@
 <script setup>
-import { watchEffect, inject } from "decagrammaton";
+import { inject } from "decagrammaton";
 import Greeting from "./Greeting.vue";
 import DeeplyNested from "./DeeplyNested.vue";
 

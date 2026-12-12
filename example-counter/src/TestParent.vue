@@ -1,6 +1,6 @@
 <script setup>
 import DemoGrid from './Test.vue'
-import { watchEffect, signal } from 'decagrammaton'
+import { signal } from 'decagrammaton'
 
 const searchQuery = signal('')
 const gridColumns = ['name', 'power']
