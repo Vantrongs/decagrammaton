@@ -11,6 +11,7 @@ import type { IRFor } from "./ir.ts";
 type Loop = Readonly<Pick<IRFor, "source" | "valueBinding" | "valueAlias" | "keyAlias" | "indexAlias">>;
 
 export interface TemplateAnalysis {
+  readonly context: string;
   readonly names: ReadonlySet<string>;
   readonly models: ReadonlySet<string>;
   readonly expressions: ReadonlyMap<string, Expression>;
@@ -18,6 +19,7 @@ export interface TemplateAnalysis {
 }
 
 export function analyzeTemplate(root?: RootNode): TemplateAnalysis {
+  const bindings = new Set<string>();
   const names = new Set<string>();
   const models = new Set<string>();
   const expressions = new Map<string, Expression>();
@@ -26,7 +28,7 @@ export function analyzeTemplate(root?: RootNode): TemplateAnalysis {
   function analyze(source: string) {
     let expression = expressions.get(source);
     if (!expression) {
-      expression = collectFreeIdentifiers(source);
+      expression = collectFreeIdentifiers(source, bindings);
       expressions.set(source, expression);
     }
     return expression;
@@ -69,14 +71,14 @@ export function analyzeTemplate(root?: RootNode): TemplateAnalysis {
       const indexAlias = index?.type === NodeTypes.SIMPLE_EXPRESSION ? parseForIdentifier(index.content) : null;
       loops.set(node, { source: source.content, valueAlias: value.content, valueBinding, keyAlias, indexAlias });
       locals = new Set(locals);
-      for (const name of forValueLocals(valueBinding)) locals.add(name);
-      if (keyAlias) locals.add(keyAlias);
-      if (indexAlias) locals.add(indexAlias);
+      for (const name of [...forValueLocals(valueBinding), keyAlias, indexAlias]) {
+        if (name === null) continue;
+        locals.add(name);
+        bindings.add(name);
+      }
     }
     if (node.tagType === ElementTypes.COMPONENT) {
-      // Unbound PascalCase and namespace tags are expressions. Bound tags
-      // resolve directly by their selected setup name during code generation.
-      if (!/^[a-z]/.test(node.tag)) analyze(node.tag);
+      if (node.tag.includes(".")) analyze(node.tag);
       const tag = camelize(node.tag.split(".")[0]);
       for (const name of [tag, capitalize(tag)]) {
         if (locals.has(name)) break;
@@ -85,13 +87,15 @@ export function analyzeTemplate(root?: RootNode): TemplateAnalysis {
     }
     // Validate even expressions that have no render code, e.g. a non-loop :key.
     for (const prop of node.props) {
-      if (prop.type !== NodeTypes.DIRECTIVE || prop === loop) continue;
+      if (prop.type !== NodeTypes.DIRECTIVE) continue;
       collect(prop.arg, locals);
-      collect(prop.exp, locals, prop.name);
+      if (prop !== loop) collect(prop.exp, locals, prop.name);
     }
     for (const child of node.children) visit(child, locals);
   }
   const locals = new Set<string>();
   for (const child of root?.children ?? []) visit(child, locals);
-  return { names, models, expressions, loops };
+  let context = "_ctx";
+  while (bindings.has(context)) context += "_";
+  return { context, names, models, expressions, loops };
 }

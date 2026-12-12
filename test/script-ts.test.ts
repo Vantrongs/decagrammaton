@@ -2,6 +2,7 @@ import "./support.ts";
 import { describe, test, expect } from "bun:test";
 import { compileSFC, freshApp } from "./support.ts";
 import { transpileScript, compileSetup } from "../src/compiler/script.ts";
+import { compile } from "../src/compiler/compile.ts";
 import { parseSFC } from "../src/compiler/parse.ts";
 import * as runtime from "../src/runtime/index.ts";
 import { createApp } from "../src/runtime/component.ts";
@@ -169,6 +170,7 @@ test("plain JS setup leaves TypeScript unloaded until the first TS component", (
     const path = require.resolve("typescript");
     for (const lang of ["js", "ts"]) {
       compile('<script setup lang="' + lang + '">const x = 1</script><template>{{ x }}</template>', "Test.vue", "test");
+      compile('<script setup>function run(defineEmits) { defineEmits() }</script>', "Local.vue", "test");
       console.log(Boolean(require.cache[path]));
     }
   `], { cwd: import.meta.dir + "/.." });
@@ -177,9 +179,9 @@ test("plain JS setup leaves TypeScript unloaded until the first TS component", (
   expect(child.stdout.toString().trim().split("\n")).toEqual(["false", "true"]);
 });
 
-test("trailing line comments stop at the interpolation boundary", () => {
+test.each(["// note", "/* note */"])("trailing %s stops at the interpolation boundary", comment => {
   const script = '<script setup lang="ts">import { x } from "./values"</script>';
-  expect(compileSFC(script + "<template>{{ x // note }}</template>"))
+  expect(compileSFC(script + `<template>{{ x ${comment} }}</template>`))
     .toBe(compileSFC(script + "<template>{{ x }}</template>"));
 });
 
@@ -210,4 +212,26 @@ test("v-for shadows type imports in models without hiding the outer model", () =
   expect(code).toContain('import { form } from "./values"');
   expect(code).toContain("_ctx.Row.text = ");
   expect(code).toContain("_ctx.form.text = ");
+});
+
+test.each([
+  ["x <!--ready.value", "x, ready", "_ctx.x <!--_ctx.ready.value"],
+  ["price<!--discount", "price, discount", "_ctx.price<!--_ctx.discount"],
+])("module comparison %s retains both operands", (expression, names, expected) => {
+  const code = compileSFC(`<script setup lang="ts">import { ${names} } from "./values"</script>
+    <template>{{ ${expression} }}</template>`);
+  expect(code).toContain(`import { ${names} } from "./values"`);
+  expect(code).toContain(expected);
+});
+
+test("package props resolve through TypeScript and register the declaration dependency", () => {
+  const deps: string[] = [];
+  const code = compile(`<script setup lang="ts">
+    import type { Position as External } from "@vue/compiler-core"
+    defineProps<External>()
+    </script><template/>`, "Test.vue", "test", path => deps.push(path));
+  for (const key of ["offset", "line", "column"])
+    expect(code).toContain(key + ": { type: Number, required: true }");
+  expect(code).not.toContain("@vue/compiler-core");
+  expect(deps).toContain(require.resolve("@vue/compiler-core/dist/compiler-core.d.ts"));
 });

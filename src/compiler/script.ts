@@ -1,5 +1,5 @@
 import {
-  compileScript,
+  babelParse, compileScript, MagicString, registerTS, walk,
   type BindingMetadata,
   type SFCDescriptor,
   type SFCScriptBlock,
@@ -10,13 +10,18 @@ import {
 } from "@vue/compiler-core";
 import { analyzeTemplate, type TemplateAnalysis } from "./template/analysis.ts";
 import { DecaCompileError } from "./errors.ts";
-import { parse } from "acorn";
+import { parse, type Program } from "acorn";
 import { full } from "acorn-walk";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
+let loadedTS: typeof import("typescript") | undefined;
 function typescript(): typeof import("typescript") {
-  return require("typescript");
+  if (loadedTS) return loadedTS;
+  const ts: typeof import("typescript") = require("typescript");
+  registerTS(() => ts);
+  loadedTS = ts;
+  return ts;
 }
 
 export function transpileScript(script: string): string {
@@ -38,27 +43,60 @@ export function transpileScript(script: string): string {
   return result.outputText;
 }
 
-function inspectSetup(compiled: SFCScriptBlock) {
-  const reserved = new Set(Object.keys(compiled.bindings!));
-  // Unicode escapes can spell any identifier. Ordinary scripts can use
-  // Vue's binding metadata without constructing a scope for every function.
-  if (!/defineEmits|\\u/.test(compiled.loc.source)) return reserved;
-  const { default: traverse }: typeof import("@babel/traverse") = require("@babel/traverse");
-  traverse({
-    type: "File",
-    program: { type: "Program", sourceType: "module", body: compiled.scriptSetupAst!, directives: [] },
-  }, {
-    Identifier({ node }) {
-      reserved.add(node.name);
-    },
-    enter({ node, scope }) {
-      if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return;
-      const callee = unwrapTSNode(node.callee);
-      if (callee.type === "Identifier" && callee.name === "defineEmits" && !scope.getBinding(callee.name))
-        throw new DecaCompileError("defineEmits is unsupported.");
-    },
+// Vue lowers a direct call in either position even when a local shadows
+// the macro. Bare expression statements can disappear without emitting __emit.
+function* emitsMacros(statements: NonNullable<SFCScriptBlock["scriptSetupAst"]>) {
+  for (const node of statements) {
+    const expressions = node.type === "VariableDeclaration" ? node.declarations.map(d => d.init)
+      : node.type === "ExpressionStatement" ? [node.expression] : [];
+    for (const expr of expressions) {
+      const call = expr && unwrapTSNode(expr);
+      if (call?.type === "CallExpression" && call.callee.type === "Identifier" && call.callee.name === "defineEmits")
+        yield { node, call };
+    }
+  }
+}
+
+function protectLocalCalls(descriptor: SFCDescriptor): SFCDescriptor {
+  const setup = descriptor.scriptSetup!;
+  // A local and its call need two identifiers. Escapes can spell either.
+  if (!/defineEmits[\s\S]*defineEmits|\\u/.test(setup.content)) return descriptor;
+  const { program } = babelParse(setup.content, {
+    sourceType: "module",
+    plugins: setup.lang === "ts" ? ["typescript", "decorators-legacy"] : [],
   });
-  return reserved;
+  for (const node of program.body) {
+    if (node.type === "ImportDeclaration" && node.source.value === "vue" && node.importKind !== "type" &&
+        node.specifiers.some(spec => spec.local.name === "defineEmits" &&
+          (spec.type !== "ImportSpecifier" || spec.importKind !== "type")))
+      throw new DecaCompileError("defineEmits is unsupported.");
+  }
+  // Keep the call for scope resolution after TypeScript has lowered its bindings.
+  let edits: MagicString | undefined;
+  for (const { node, call } of emitsMacros(program.body)) {
+    edits ??= new MagicString(setup.content);
+    if (node.type === "ExpressionStatement") edits.prependLeft(node.start!, "void ");
+    else edits.prependLeft(call.start!, "(0, ").appendLeft(call.end!, ")");
+  }
+  if (!edits) return descriptor;
+  const content = edits.toString();
+  const { start, end } = setup.loc;
+  const source = descriptor.source.slice(0, start.offset) + content + descriptor.source.slice(end.offset);
+  const loc = { start, end: { ...end, offset: start.offset + content.length }, source: content };
+  return { ...descriptor, source, scriptSetup: { ...setup, content, loc } };
+}
+
+function checkEmits(ast: Program, calls: Set<number>, compiled: SFCScriptBlock) {
+  if (!calls.size) return;
+  if (compiled.scriptSetupAst!.some(node => node.type === "TSDeclareFunction" && node.declare && node.id?.name === "defineEmits"))
+    return;
+  const { analyze }: typeof import("eslint-scope") = require("eslint-scope");
+  const scopes = analyze(ast as Parameters<typeof analyze>[0], {
+    sourceType: "module", ecmaVersion: 2024, ignoreEval: true,
+  });
+  for (const { identifier } of scopes.globalScope!.through) {
+    if (calls.has(identifier.range![0])) throw new DecaCompileError("defineEmits is unsupported.");
+  }
 }
 
 // Vue copies the defineOptions argument before its own props. Skip the entire
@@ -93,7 +131,14 @@ function available(name: string, reserved: ReadonlySet<string>) {
 // component declaration. Only rename generated calls, never authored references
 // (including calls inside defineOptions, props and default values).
 function lowerHelpers(compiled: SFCScriptBlock, marker: string, helperModule: string) {
-  const reserved = inspectSetup(compiled);
+  const reserved = new Set(Object.keys(compiled.bindings!));
+  if (compiled.loc.source.includes("\\u")) {
+    for (const statement of compiled.scriptSetupAst!) walk(statement, {
+      enter(node: { type: string; name: string }) {
+        if (node.type === "Identifier") reserved.add(node.name);
+      },
+    });
+  }
   const bindingName = available(marker, reserved);
   const declaration = "const " + marker + " =";
   const start = compiled.content.indexOf(declaration);
@@ -171,25 +216,33 @@ export function compileSetup(descriptor: SFCDescriptor, id: string, analysis = a
     const isTS = setup.lang === "ts";
     const marker = uniqueMarker(setup.content, "__deca_component__");
     const helperModule = uniqueMarker(setup.content, "decagrammaton:generated");
-    const compiled = compileScript(setupDescriptor(descriptor, analysis), {
+    const compiled = compileScript(protectLocalCalls(setupDescriptor(descriptor, analysis)), {
       id,
       fs: isTS ? typescript().sys : undefined,
       sourceMap: false,
       genDefaultAs: marker,
       templateOptions: { compilerOptions: { runtimeModuleName: helperModule } },
     });
+    if (/defineEmits|\\u/.test(setup.content) && !emitsMacros(compiled.scriptSetupAst!).next().done)
+      throw new DecaCompileError("defineEmits is unsupported.");
     const { lowered, bindingName } = lowerHelpers(compiled, marker, helperModule);
     const content = isTS ? transpileScript(lowered) : lowered;
     const identifiers = new Set<string>();
-    const ast = parse(content, { ecmaVersion: "latest", sourceType: "module" });
+    const calls = new Set<number>();
+    const ast = parse(content, {
+      ecmaVersion: "latest", sourceType: "module", ranges: /defineEmits|\\u/.test(content),
+    });
     full(ast, node => {
       if (node.type === "Identifier") identifiers.add(node.name);
+      if (node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.name === "defineEmits")
+        calls.add(node.callee.start);
       if (node.type === "ImportDeclaration") {
         if (node.source.value === "vue")
           throw new DecaCompileError("Import reactive APIs from decagrammaton.");
         for (const specifier of node.specifiers) identifiers.add(specifier.local.name);
       }
     });
+    checkEmits(ast, calls, compiled);
     return {
       content,
       bindingName,

@@ -862,3 +862,136 @@ test("a hoisted function local does not bind defineEmits in another function", (
     function other() { return defineEmits() }
     </script>`)).toThrow(/defineEmits is unsupported/);
 });
+
+test.each(["await value", "x <!--", "#! note\nvalue", "x\n--> note", "x #! note"])("invalid module expression %s is rejected", expression => {
+  expect(() => compileSFC(`<template>{{ ${expression} }}</template>`)).toThrow(DecaCompileError);
+});
+
+test("async arrows retain valid await expressions in module mode", () => {
+  const code = compileSFC("<template>{{ rows.map(async x => await read(x)) }}</template>");
+  parse(code, { ecmaVersion: "latest", sourceType: "module" });
+  expect(code).toContain("async x => await _ctx.read(x)");
+});
+
+test("do-while body and test references are spliced in source order", () => {
+  const code = compileSFC("<template>{{ class { static { do { tick() } while (running) } } }}</template>");
+  parse(code, { ecmaVersion: "latest", sourceType: "module" });
+  expect(code).toContain("do { _ctx.tick() } while (_ctx.running)");
+});
+
+test("hyphenated component names use setup bindings alongside namespace components", () => {
+  const source = `<script setup lang="ts">
+    import { AppSwitch, My3d, AppDefault, Foo3D, Icons } from "./components"
+    </script><template><App-switch/><My-3d/><App-default/><Foo-3D/><Icons.Check/></template>`;
+  const child = (label: string) => ({ setup: () => ({ label }), render: compileRender("{{label}}") });
+  const Card = component(source, {
+    AppSwitch: child("a"), My3d: child("b"), AppDefault: child("c"), Foo3D: child("d"),
+    Icons: { Check: child("e") },
+  });
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("abcde");
+});
+
+test.each([
+  ...["p", "Card", "slot"].map(tag => `<template><${tag} v-for:[a+]="item in items"/></template>`),
+  '<template :key="a +"><div/></template>',
+  '<script setup :bad="a +">const x = 1</script><template/>',
+  '<style :bad="a +"></style><template/>',
+  '<custom :[a+]="x"/><template/>',
+  '{{ a + }}<template/>',
+])("discarded expressions still fail validation in %s", source => {
+  expect(() => compileSFC(source)).toThrow(DecaCompileError);
+});
+
+test.each([
+  ["{{ rows.map(_ctx => getId(_ctx)) // note }}", "10,20"],
+  ['<p v-for="_ctx in rows" :key="getId(_ctx)">{{ _ctx }}</p>', "12"],
+])("a local _ctx preserves setup access in %s", (template, expected) => {
+  const seen = new Set<number>();
+  const Card = component(`<script setup>
+    import { record } from "./fixture"
+    const rows = [1, 2]
+    const getId = value => { record(value); return value * 10 }
+    </script><template>${template}</template>`, { record: (value: number) => seen.add(value) });
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe(expected);
+  expect(seen).toEqual(new Set([1, 2]));
+});
+
+test("a handler parameter named _ctx receives the event and keeps setup access", () => {
+  const seen: Event[] = [];
+  const Card = component(`<script setup>
+    import { record } from "./fixture"
+    const getId = event => record(event)
+    </script><template><button @click="_ctx => getId(_ctx)"/></template>`,
+    { record: (event: Event) => seen.push(event) });
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  app.querySelector("button")!.click();
+  expect(seen.map(event => event.type)).toEqual(["click"]);
+});
+
+test("context allocation skips every colliding local and otherwise keeps _ctx", () => {
+  expect(compileSFC("<template>{{ _ctx }}</template>")).toContain("function render(_ctx,");
+  const { app } = mountTemplate("{{ [1].map(_ctx => [2].map(_ctx_ => add(_ctx, _ctx_))) }}", {
+    add: (a: number, b: number) => a + b,
+  });
+  expect(app.textContent).toBe("3");
+});
+
+test("TypeScript parameter properties and merged namespaces bind defineEmits in emitted JS", () => {
+  const Card = component(`<script setup lang="ts">
+    let called = false
+    class Button {
+      constructor(public defineEmits: () => void) { defineEmits() }
+    }
+    new Button(() => { called = true })
+    namespace Util { export function defineEmits() { return 1 } }
+    namespace Util { export const result = defineEmits() }
+    const result = Util.result
+    </script><template>{{ called }}:{{ result }}</template>`);
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("true:1");
+});
+
+test.each(["js", "ts"])("a top-level %s function named defineEmits keeps its return value", lang => {
+  const Card = component(`<script setup lang="${lang}">
+    const defineEmits = () => 42; const answer = defineEmits()
+    </script><template>{{ answer }}</template>`);
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("42");
+});
+
+test("a declared ambient function survives type erasure as an external reference", () => {
+  const code = compileSFC(`<script setup lang="ts">
+    declare function defineEmits(): void
+    function run() { defineEmits() }
+    </script>`);
+  expect(code).toContain("defineEmits()");
+});
+
+test.each([
+  'import { defineEmits } from "vue"; const emit = defineEmits(["ready"]); emit("ready")',
+  'function run() { defineEmits?.() }',
+  'function run(defineEmits = () => 0) { return defineEmits() } defineEmits?.()',
+  String.raw`function run() { define\u0045mits?.() }`,
+  'function run(x = defineEmits()) { var defineEmits = () => 1 }',
+])("unsupported or unbound emit calls fail in %s", source => {
+  expect(() => compileSFC(`<script setup>${source}</script>`)).toThrow(DecaCompileError);
+});
+
+test("setup-level var hoisting preserves both statement and initializer calls", () => {
+  const Card = component(`<script setup>
+    let calls = 0
+    if (true) { var defineEmits = () => ++calls }
+    defineEmits()
+    const result = defineEmits()
+    </script><template>{{ result }}</template>`);
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("2");
+});

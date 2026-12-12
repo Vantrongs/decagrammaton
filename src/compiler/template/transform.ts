@@ -14,7 +14,11 @@ import type { IRNode, IRElement, IRIf, IRComponent, IRSlot, IRModel } from "./ir
 type Loops = TemplateAnalysis["loops"];
 
 export function transform(root?: RootNode, analysis = analyzeTemplate(root)) {
-  return { nodes: transformChildren(root?.children ?? [], analysis.loops), expressions: analysis.expressions };
+  return {
+    nodes: transformChildren(root?.children ?? [], analysis.loops),
+    expressions: analysis.expressions,
+    context: analysis.context,
+  };
 }
 
 function transformChildren(children: Array<TemplateChildNode>, loops: Loops): Array<IRNode> {
