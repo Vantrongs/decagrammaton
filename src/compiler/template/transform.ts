@@ -8,21 +8,16 @@ import {
   NodeTypes,
 } from "@vue/compiler-core";
 import { DecaCompileError } from "../errors.ts";
-import { parseForIdentifier, parseForValueAlias } from "./expression.ts";
-import type { IRNode, IRElement, IRIf, IRFor, IRComponent, IRSlot, IRModel } from "./ir.ts";
+import { analyzeTemplate, type TemplateAnalysis } from "./analysis.ts";
+import type { IRNode, IRElement, IRIf, IRComponent, IRSlot, IRModel } from "./ir.ts";
 
-interface ForParseResultLike {
-  source: SimpleExpressionNode;
-  value?: SimpleExpressionNode;
-  key?: SimpleExpressionNode;
-  index?: SimpleExpressionNode;
+type Loops = TemplateAnalysis["loops"];
+
+export function transform(root?: RootNode, analysis = analyzeTemplate(root)) {
+  return { nodes: transformChildren(root?.children ?? [], analysis.loops), expressions: analysis.expressions };
 }
 
-export function transform(root: RootNode): Array<IRNode> {
-  return transformChildren(root.children);
-}
-
-function transformChildren(children: Array<TemplateChildNode>): Array<IRNode> {
+function transformChildren(children: Array<TemplateChildNode>, loops: Loops): Array<IRNode> {
   const out: Array<IRNode> = [];
 
   for (let i = 0; i < children.length; i++) {
@@ -37,7 +32,7 @@ function transformChildren(children: Array<TemplateChildNode>): Array<IRNode> {
             `v-${cond.name} on <${child.tag}> has no matching v-if.`,
           );
         }
-        const group = collectIfGroup(children, i);
+        const group = collectIfGroup(children, i, loops);
         out.push(group.node);
         i = group.next - 1; // -1 because the for-loop re-increments
         continue;
@@ -45,14 +40,17 @@ function transformChildren(children: Array<TemplateChildNode>): Array<IRNode> {
 
       // A v-for is self-contained: one element renders as one reactive list.
       // Unlike v-if it does not fold siblings, so no group scan is needed.
-      const forResult = forDirective(child);
+      const forResult = loops.get(child);
       if (forResult) {
-        out.push(transformFor(child, forResult));
+        out.push({
+          kind: "for", loc: child.loc, ...forResult,
+          keyExpr: keyBinding(child), children: [transformElement(child, loops)],
+        });
         continue;
       }
     }
 
-    const node = transformChild(child);
+    const node = transformChild(child, loops);
     if (node !== null) out.push(node);
   }
 
@@ -65,12 +63,13 @@ function transformChildren(children: Array<TemplateChildNode>): Array<IRNode> {
 function collectIfGroup(
   children: Array<TemplateChildNode>,
   start: number,
+  loops: Loops,
 ): { node: IRIf; next: number } {
   const branches: IRIf["branches"] = [];
 
   const first = children[start] as ElementNode;
   const firstCond = conditionalDirective(first)!; // caller checked it's "if"
-  branches.push({ condition: firstCond.exp, children: [transformElement(first)] });
+  branches.push({ condition: firstCond.exp, children: [transformElement(first, loops)] });
 
   let next = start + 1;
   let i = next;
@@ -83,12 +82,12 @@ function collectIfGroup(
     if (c.type === NodeTypes.ELEMENT) {
       const cond = conditionalDirective(c);
       if (cond && cond.name === "else-if") {
-        branches.push({ condition: cond.exp, children: [transformElement(c)] });
+        branches.push({ condition: cond.exp, children: [transformElement(c, loops)] });
         next = ++i;
         continue;
       }
       if (cond && cond.name === "else") {
-        branches.push({ condition: null, children: [transformElement(c)] });
+        branches.push({ condition: null, children: [transformElement(c, loops)] });
         next = i + 1;
         break; // v-else terminates the chain
       }
@@ -127,49 +126,6 @@ function conditionalDirective(
   return null;
 }
 
-// Return the v-for directive's parsed result, or null. baseParse hands us the
-// alias split via `forParseResult`; we only surface it here.
-function forDirective(node: ElementNode): ForParseResultLike | null {
-  for (const prop of node.props) {
-    if (prop.type !== NodeTypes.DIRECTIVE) continue;
-    const dir = prop as DirectiveNode;
-    if (dir.name === "for") {
-      const parsed = (dir as unknown as { forParseResult?: ForParseResultLike })
-        .forParseResult;
-      if (!parsed || !parsed.source) {
-        throw new DecaCompileError(`Malformed v-for on <${node.tag}>.`);
-      }
-      return parsed;
-    }
-  }
-  return null;
-}
-
-// Lower a v-for element into an IRFor. The row template is the element rendered
-// with its v-for/`:key` directives stripped (they are consumed here, not by the
-// row's own transformElement). v-if + v-for on the SAME element is rejected:
-// Vue gives v-if higher priority so it cannot see the loop variable — always a
-// footgun. Fail loud; nest instead.
-function transformFor(node: ElementNode, parsed: ForParseResultLike): IRFor {
-  const value = parsed.value?.content;
-  if (!value) {
-    throw new DecaCompileError(
-      `v-for on <${node.tag}> has no item alias (write \`item in items\`).`,
-    );
-  }
-
-  return {
-    kind: "for", loc: node.loc,
-    source: parsed.source.content,
-    valueBinding: parseForValueAlias(value),
-    valueAlias: value,
-    keyAlias: parsed.key ? parseForIdentifier(parsed.key.content) : null,
-    indexAlias: parsed.index ? parseForIdentifier(parsed.index.content) : null,
-    keyExpr: keyBinding(node),
-    children: [transformElement(node)],
-  };
-}
-
 // Extract the `:key` bind expression from a v-for element, or null when
 // unkeyed. `:key` arrives as a normal v-bind prop (arg "key").
 function keyBinding(node: ElementNode): string | null {
@@ -191,10 +147,10 @@ function keyBinding(node: ElementNode): string | null {
 
 // Transform a single non-conditional, non-loop child. Conditional groups and
 // v-for are handled by transformChildren before this is reached.
-function transformChild(node: TemplateChildNode): IRNode | null {
+function transformChild(node: TemplateChildNode, loops: Loops): IRNode | null {
   switch (node.type) {
     case NodeTypes.ELEMENT:
-      return transformElement(node);
+      return transformElement(node, loops);
 
     case NodeTypes.TEXT: {
       return { kind: "text", loc: node.loc, value: node.content };
@@ -215,7 +171,7 @@ function transformChild(node: TemplateChildNode): IRNode | null {
   }
 }
 
-function transformElement(node: ElementNode): IRElement | IRComponent | IRSlot {
+function transformElement(node: ElementNode, loops: Loops): IRElement | IRComponent | IRSlot {
   // Component tags (tagType 1) are resolved at RUNTIME via `_ctx[tag]`, not via a
   // build-time ark creator — a component is a compiled safe module, not a leaf.
   // Routing here (the single ElementNode handler) means components compose
@@ -229,13 +185,13 @@ function transformElement(node: ElementNode): IRElement | IRComponent | IRSlot {
   }
   if (voidTags.has(node.tag) && node.children.length) throw new DecaCompileError(`Void element <${node.tag}> cannot have children.`);
   if (node.tagType === 1 && !creators.has(node.tag)) {
-    return transformComponent(node);
+    return transformComponent(node, loops);
   }
   // A `<slot>` outlet (tagType 2) inside this component's own template. Only the
   // DEFAULT slot is supported: a `name`/`:name` (named slot) or any `v-bind`
   // (scoped slot) is rejected fail-loud. Its own children are the fallback.
   if (node.tagType === 2) {
-    return transformSlot(node);
+    return transformSlot(node, loops);
   }
   if (node.tagType !== 0 && !creators.has(node.tag)) {
     throw new DecaCompileError(
@@ -257,7 +213,7 @@ function transformElement(node: ElementNode): IRElement | IRComponent | IRSlot {
         continue;
       }
 
-      // v-for and its `:key` are consumed by transformFor (which then renders
+      // v-for and its `:key` are consumed by transformChildren (which then renders
       // this element as the row template); skip them here.
       if (dir.name === "for") {
         continue;
@@ -324,7 +280,7 @@ function transformElement(node: ElementNode): IRElement | IRComponent | IRSlot {
     events,
     attrs,
     model: modelDir ? buildModel(modelDir, node, attrs) : null,
-    children: transformChildren(node.children),
+    children: transformChildren(node.children, loops),
   };
 }
 
@@ -433,7 +389,7 @@ function buildModel(
   return { kind, expression: exp.content, staticValue, lazy, number, trim };
 }
 
-function transformComponent(node: ElementNode): IRComponent {
+function transformComponent(node: ElementNode, loops: Loops): IRComponent {
   const props: IRComponent["props"] = [];
 
   for (const prop of node.props) {
@@ -463,7 +419,7 @@ function transformComponent(node: ElementNode): IRComponent {
 
       if (dir.name === "bind") {
         const arg = dir.arg as SimpleExpressionNode | undefined;
-        // The v-for `:key` on a component element is consumed by transformFor.
+        // The v-for `:key` on a component element is consumed by transformChildren.
         if (arg && arg.isStatic && arg.content === "key") continue;
         if (!arg || !arg.isStatic) {
           throw new DecaCompileError(
@@ -513,7 +469,7 @@ function transformComponent(node: ElementNode): IRComponent {
   // The default-slot body: null when the parent passes nothing (whitespace-only
   // children already collapse to [] in transformChildren), so codegen omits the
   // slots argument and existing childless `<Child />` usage is unchanged.
-  const body = transformChildren(node.children);
+  const body = transformChildren(node.children, loops);
   const slot = body.length > 0 ? body : null;
 
   return { kind: "component", loc: node.loc, tag: node.tag, props, slot };
@@ -524,7 +480,7 @@ function transformComponent(node: ElementNode): IRComponent {
 // slot — both rejected fail-loud. Every other directive on `<slot>` is likewise
 // unsupported. The outlet's own children become the fallback (shown when the
 // parent supplies no slot content).
-function transformSlot(node: ElementNode): IRSlot {
+function transformSlot(node: ElementNode, loops: Loops): IRSlot {
   for (const prop of node.props) {
     if (prop.type === NodeTypes.DIRECTIVE) {
       const dir = prop as DirectiveNode;
@@ -553,7 +509,7 @@ function transformSlot(node: ElementNode): IRSlot {
     );
   }
 
-  return { kind: "slot", loc: node.loc, fallback: transformChildren(node.children) };
+  return { kind: "slot", loc: node.loc, fallback: transformChildren(node.children, loops) };
 }
 
 function transformOn(dir: DirectiveNode, tag: string): IRElement["events"][number] {

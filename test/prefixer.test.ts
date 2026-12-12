@@ -68,6 +68,7 @@ describe("rewriteExpression — fail-loud rejections (slice 3.5)", () => {
   test("trailing content (statement injection) throws", () => {
     // The single-expression parse closes off `count; evil()`.
     expect(() => rewriteExpression("count; evil()")).toThrow(/trailing content/i);
+    expect(() => rewriteExpression("a /* comment */ b")).toThrow(/trailing content/i);
   });
 
   test("a statement-body arrow is rejected (untracked local bindings)", () => {

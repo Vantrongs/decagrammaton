@@ -1,5 +1,6 @@
 import { parseSFC } from "./parse.ts";
 import { compileSetup } from "./script.ts";
+import { analyzeTemplate } from "./template/analysis.ts";
 import { transform } from "./template/transform.ts";
 import { generate } from "./template/codegen.ts";
 import { DecaCompileError } from "./errors.ts";
@@ -8,7 +9,10 @@ import type { SFCDescriptor } from "@vue/compiler-sfc";
 
 export function compile(source: string, filename: string, id: string, onDependency?: (path: string) => void): string {
   const descriptor = parseSFC(source, filename);
-  const script = compileSetup(descriptor, id);
+  const template = descriptor.template;
+  if (template && !template.ast) throw new DecaCompileError("Template AST unavailable.");
+  const analysis = analyzeTemplate(template?.ast);
+  const script = compileSetup(descriptor, id, analysis);
   if (onDependency) script.deps?.forEach(onDependency);
   const used = script.identifiers;
   function allocate(name: string) {
@@ -18,10 +22,8 @@ export function compile(source: string, filename: string, id: string, onDependen
   }
   const imports = new Map<string, string>();
   const render = allocate("render");
-  const template = descriptor.template;
-  if (template && !template.ast) throw new DecaCompileError("Template AST unavailable.");
   const body = generate(
-    template ? transform(template.ast!) : [],
+    transform(template?.ast, analysis),
     collectStyles(descriptor.styles),
     (name) => {
       if (!imports.has(name)) imports.set(name, allocate(name));

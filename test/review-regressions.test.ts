@@ -68,10 +68,10 @@ test("quoted kebab-case prop destructuring stays reactive in setup and template"
 
 async function checkPropsInvalidation(transitive: boolean) {
   const dir = mkdtempSync("/tmp/decagrammaton-");
-  const file = resolve(dir, transitive ? "base.ts" : "props.ts");
+  const file = resolve(dir, transitive ? "base.ts" : "schema.ts");
   const id = resolve(dir, "Card.vue") + "?v=1";
   const source =
-    '<script setup lang="ts">import { Props } from "./props";defineProps<Props>()</script><template/>';
+    '<script setup lang="ts">import { Props } from "./schema";defineProps<Props>()</script><template/>';
   const { transform, handleHotUpdate, watchChange } = malkuth();
   if (
     typeof transform !== "function" ||
@@ -94,12 +94,12 @@ async function checkPropsInvalidation(transitive: boolean) {
   };
   try {
     if (transitive)
-      writeFileSync(resolve(dir, "props.ts"), 'import type { Base } from "./base"; export interface Props extends Base {}');
+      writeFileSync(resolve(dir, "schema.ts"), 'import type { Base } from "./base"; export interface Props extends Base {}');
     const name = transitive ? "Base" : "Props";
     writeFileSync(file, `export interface ${name} { first: number }`);
     const first = await compile() as { code: string };
     expect(first.code).toContain("first:");
-    expect(first.code).not.toContain('from "./props"');
+    expect(first.code).not.toContain('from "./schema"');
     expect(watched.has(file)).toBe(true);
     writeFileSync(file, `export interface ${name} { second: boolean }`);
     const affected = await handleHotUpdate.call(
@@ -154,6 +154,8 @@ test("unsupported setup languages, emits, external styles and TS syntax fail dur
     "<script setup lang>const value = 0</script>",
     "<script setup>const emit = true ? defineEmits() : null</script>",
     "<script setup>const call = () => defineEmits()</script>",
+    '<script setup lang="ts">enum E { value = defineEmits() }</script>',
+    String.raw`<script setup>const call = () => define\u0045mits()</script>`,
     '<style src="./x.css"/>',
     ...["tsx", "jsx", "coffee"].map(
       (lang) => `<script setup lang="${lang}">const n = 1</script>`,
@@ -810,4 +812,53 @@ test("template-only imports survive in loop sources, keys, handlers, models and 
   expect(model.text).toBe("changed");
   app.querySelector("button")!.click();
   expect(calls).toEqual(["inner"]);
+});
+
+test("both generated TS helpers stay distinct from template and options bindings", () => {
+  const Card = component(`<script setup lang="ts">
+    import { options as _defineComponent, defaults as _mergeDefaults } from "fixture";
+    defineOptions(_defineComponent())
+    withDefaults(defineProps<{ title?: string }>(), _mergeDefaults)
+    </script><template>{{title}}:{{_defineComponent().name}}:{{_mergeDefaults.title}}</template>`,
+    { options: () => ({ name: "authored" }), defaults: { title: "default" } },
+  );
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("default:authored:default");
+});
+
+test("a prop does not declare a setup function named defineEmits", () => {
+  expect(() => compileSFC('<script setup>defineProps(["defineEmits"]); defineEmits()</script>'))
+    .toThrow(/defineEmits is unsupported/);
+});
+
+test("named function expressions and hoisted locals can call their own defineEmits", () => {
+  const Card = component(`<script setup>
+    const recur = function defineEmits(n) { return n ? defineEmits(n-1) : "done" }
+    function run() {
+      if (true) { var defineEmits = () => recur(1) }
+      return defineEmits()
+    }
+    </script><template>{{run()}}</template>`);
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("done");
+});
+
+test("authored helper-shaped calls inside defineOptions are left intact", () => {
+  const Card = component(`<script setup>
+    import { defaults as _mergeDefaults } from "fixture";
+    defineOptions({ nested: {
+  props: /*@__PURE__*/_mergeDefaults()
+    } })
+    const { title = "ok" } = defineProps(["title"])
+    </script><template>{{title}}</template>`, { defaults: () => "authored" });
+  expect(Card).toMatchObject({ nested: { props: "authored" } });
+});
+
+test("a hoisted function local does not bind defineEmits in another function", () => {
+  expect(() => compileSFC(`<script setup>
+    function local() { if (true) { var defineEmits = () => 1 } return defineEmits() }
+    function other() { return defineEmits() }
+    </script>`)).toThrow(/defineEmits is unsupported/);
 });

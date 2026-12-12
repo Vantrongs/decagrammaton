@@ -9,6 +9,7 @@ import { DecaCompileError } from "./errors.ts";
 function templateOptions(): ParserOptions {
   let opening = false;
   return {
+    prefixIdentifiers: false,
     getNamespace(...args) {
       opening = true;
       return parserOptions.getNamespace!(...args);
@@ -21,7 +22,9 @@ function templateOptions(): ParserOptions {
   };
 }
 export function parseSFC(source: string, filename: string): SFCDescriptor {
-  const { descriptor, errors } = parse(source, { filename, ignoreEmpty: false, templateParseOptions: templateOptions() });
+  const { descriptor, errors } = parse(source, {
+    filename, sourceMap: false, ignoreEmpty: false, templateParseOptions: templateOptions(),
+  });
   if (errors.length)
     throw new DecaCompileError(filename + "\n" + errors.map((e) => e.message).join("\n"));
   return descriptor;

@@ -2,15 +2,25 @@ import {
   compileScript,
   type BindingMetadata,
   type SFCDescriptor,
+  type SFCScriptBlock,
 } from "@vue/compiler-sfc";
-import { ElementTypes, NodeTypes, walkIdentifiers, type ExpressionNode, type TemplateChildNode } from "@vue/compiler-core";
-import { camelize, capitalize } from "@vue/shared";
-import { forValueLocals, parseForIdentifier, parseForValueAlias, parseHandler } from "./template/expression.ts";
+import {
+  createInterpolation, createRoot, createSimpleExpression, ElementTypes,
+  locStub, Namespaces, NodeTypes, unwrapTSNode,
+} from "@vue/compiler-core";
+import { analyzeTemplate, type TemplateAnalysis } from "./template/analysis.ts";
 import { DecaCompileError } from "./errors.ts";
-import { parseSFC } from "./parse.ts";
 import { parse } from "acorn";
-import ts from "typescript";
+import { full } from "acorn-walk";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+function typescript(): typeof import("typescript") {
+  return require("typescript");
+}
+
 export function transpileScript(script: string): string {
+  const ts = typescript();
   const result = ts.transpileModule(script, {
     reportDiagnostics: true,
     compilerOptions: {
@@ -28,332 +38,160 @@ export function transpileScript(script: string): string {
   return result.outputText;
 }
 
-interface Edit {
-  start: number;
-  end: number;
-  text: string;
-}
-function applyEdits(source: string, edits: Edit[]) {
-  const parts: string[] = [];
-  let offset = 0;
-  for (const { start, end, text } of edits.sort((a, b) => a.start - b.start)) {
-    parts.push(source.slice(offset, start), text);
-    offset = end;
-  }
-  return parts.join("") + source.slice(offset);
-}
-
-// Vue assigns fixed helper names. Bind authored symbols before Vue combines
-// the two namespaces, while TypeScript can still distinguish their references.
-function withSetupProgram<T>(
-  source: string,
-  inspect: (
-    service: ts.LanguageService,
-    program: ts.Program,
-    ast: ts.SourceFile,
-  ) => T,
-): T {
-  const file = "/setup.ts";
-  const snapshot = ts.ScriptSnapshot.fromString(source);
-  const service = ts.createLanguageService({
-    getScriptFileNames: () => [file],
-    getScriptVersion: () => "0",
-    getScriptSnapshot: (path) => (path === file ? snapshot : undefined),
-    getCurrentDirectory: () => "/",
-    getCompilationSettings: () => ({
-      noLib: true,
-      noResolve: true,
-      target: ts.ScriptTarget.Latest,
-    }),
-    getDefaultLibFileName: () => "",
-    fileExists: (path) => path === file,
-    readFile: (path) => (path === file ? source : undefined),
+function inspectSetup(compiled: SFCScriptBlock) {
+  const reserved = new Set(Object.keys(compiled.bindings!));
+  // Unicode escapes can spell any identifier. Ordinary scripts can use
+  // Vue's binding metadata without constructing a scope for every function.
+  if (!/defineEmits|\\u/.test(compiled.loc.source)) return reserved;
+  const { default: traverse }: typeof import("@babel/traverse") = require("@babel/traverse");
+  traverse({
+    type: "File",
+    program: { type: "Program", sourceType: "module", body: compiled.scriptSetupAst!, directives: [] },
+  }, {
+    Identifier({ node }) {
+      reserved.add(node.name);
+    },
+    enter({ node, scope }) {
+      if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return;
+      const callee = unwrapTSNode(node.callee);
+      if (callee.type === "Identifier" && callee.name === "defineEmits" && !scope.getBinding(callee.name))
+        throw new DecaCompileError("defineEmits is unsupported.");
+    },
   });
-  try {
-    const program = service.getProgram()!;
-    const ast = program.getSourceFile(file)!;
-    return inspect(service, program, ast);
-  } finally {
-    service.dispose();
-  }
+  return reserved;
 }
 
-function protectBindings(source: string, names: Map<string, string>) {
-  return withSetupProgram(source, (service, program, ast) => {
-    const symbols = program
-      .getTypeChecker()
-      .getSymbolsInScope(ast, ts.SymbolFlags.Value | ts.SymbolFlags.Alias);
-    const edits: Edit[] = [];
-    for (const symbol of symbols) {
-      const alias = names.get(symbol.name);
-      const declaration = symbol.declarations?.[0] as
-        ts.NamedDeclaration | undefined;
-      if (!alias || !declaration?.name) continue;
-      const references = service.findRenameLocations(
-        ast.fileName,
-        declaration.name.getStart(ast),
-        false,
-        false,
-        true,
-      );
-      if (!references)
-        throw new DecaCompileError(
-          "Cannot resolve setup binding " + symbol.name,
-        );
-      for (const { textSpan, prefixText, suffixText } of references)
-        edits.push({
-          start: textSpan.start,
-          end: textSpan.start + textSpan.length,
-          text: (prefixText ?? "") + alias + (suffixText ?? ""),
-        });
-    }
-    return applyEdits(source, edits);
+// Vue copies the defineOptions argument before its own props. Skip the entire
+// authored expression, which can itself contain a call resembling the helper.
+function afterOptions(compiled: SFCScriptBlock, body: string) {
+  for (const statement of compiled.scriptSetupAst!) {
+    if (statement.type !== "ExpressionStatement") continue;
+    const call = unwrapTSNode(statement.expression);
+    if (call.type !== "CallExpression" || call.callee.type !== "Identifier" ||
+        call.callee.name !== "defineOptions" || !call.arguments[0]) continue;
+    const options = unwrapTSNode(call.arguments[0]);
+    const text = compiled.loc.source.slice(options.start!, options.end!);
+    const start = body.indexOf(text);
+    if (start < 0) throw new DecaCompileError("Missing component options.");
+    return start + text.length;
+  }
+  return 0;
+}
+
+function uniqueMarker(source: string, prefix: string) {
+  let marker = prefix;
+  for (let i = 1; source.includes(marker); i++) marker = prefix + i;
+  return marker;
+}
+
+function available(name: string, reserved: ReadonlySet<string>) {
+  while (reserved.has(name)) name += "_";
+  return name;
+}
+
+// Vue emits a single helper import, followed by the authored module and the
+// component declaration. Only rename generated calls, never authored references
+// (including calls inside defineOptions, props and default values).
+function lowerHelpers(compiled: SFCScriptBlock, marker: string, helperModule: string) {
+  const reserved = inspectSetup(compiled);
+  const bindingName = available(marker, reserved);
+  const declaration = "const " + marker + " =";
+  const start = compiled.content.indexOf(declaration);
+  if (start < 0) throw new DecaCompileError("Missing component declaration.");
+  let preamble = compiled.content.slice(0, start);
+  let body = compiled.content.slice(start + declaration.length);
+  const firstLine = preamble.slice(0, preamble.indexOf("\n"));
+  const suffix = ' } from "' + helperModule + '"';
+  if (firstLine.includes(helperModule)) {
+    if (!firstLine.startsWith("import { ") || !firstLine.endsWith(suffix))
+      throw new DecaCompileError("Unexpected Vue helper import.");
+    const helpers = firstLine.slice("import { ".length, -suffix.length).split(", ");
+    const imports = helpers.map(spec => {
+      const [helper, local] = spec.split(" as ");
+      if ((helper !== "defineComponent" && helper !== "mergeDefaults") || local !== "_" + helper)
+        throw new DecaCompileError("Unsupported Vue runtime helper " + helper);
+      if (!reserved.has(local) && !compiled.loc.source.includes(local)) return spec;
+      const alias = available(uniqueMarker(compiled.loc.source, local + "__"), reserved);
+      const prefix = helper === "defineComponent" ? " /*@__PURE__*/" : "\n  props: /*@__PURE__*/";
+      const offset = helper === "mergeDefaults" ? afterOptions(compiled, body) : 0;
+      const call = body.indexOf(prefix + local + "(", offset);
+      if (call < 0) throw new DecaCompileError("Missing Vue helper call " + helper);
+      const pos = call + prefix.length;
+      body = body.slice(0, pos) + alias + body.slice(pos + local.length);
+      return helper + " as " + alias;
+    });
+    preamble = 'import { ' + imports.join(", ") + ' } from "decagrammaton/runtime"' +
+      preamble.slice(firstLine.length);
+  }
+  return { bindingName, lowered: preamble + "const " + bindingName + " =" + body };
+}
+
+// Vue keys its template usage cache by content. Give it only the resolved
+// references, so it cannot rediscover shadowed bindings or skip lang="html".
+function setupDescriptor(descriptor: SFCDescriptor, { names, models }: TemplateAnalysis): SFCDescriptor {
+  if (descriptor.scriptSetup?.lang !== "ts" && !models.size)
+    return { ...descriptor, template: null };
+  const content = "decagrammaton:" + JSON.stringify([[...names], [...models]]);
+  const ast = createRoot(Array.from(names, name =>
+    createInterpolation({ ...createSimpleExpression(name), ast: null }, locStub),
+  ));
+  if (models.size) ast.children.push({
+    type: NodeTypes.ELEMENT, tag: "input", tagType: ElementTypes.ELEMENT, ns: Namespaces.HTML,
+    children: [], loc: locStub, codegenNode: undefined,
+    props: Array.from(models, name => ({
+      type: NodeTypes.DIRECTIVE, name: "model", arg: undefined, modifiers: [],
+      exp: createSimpleExpression(name), loc: locStub,
+    })),
   });
+  return { ...descriptor, template: { type: "template", attrs: {}, loc: locStub, content, ast } };
 }
 
-// compileScript uses the template to retain runtime imports and to recognise
-// direct v-model targets. Its import scan misses loop and inline handler scopes.
-function setupDescriptor(descriptor: SFCDescriptor): SFCDescriptor {
-  const template = descriptor.template;
-  if (template && !template.ast) return descriptor;
-
-  const names = new Set<string>();
-  const models = new Set<string>();
-  function collect(exp: ExpressionNode | undefined, locals: Set<string>) {
-    if (exp?.type !== NodeTypes.SIMPLE_EXPRESSION || exp.isStatic) return;
-    if (exp.ast) {
-      walkIdentifiers(exp.ast, ({ name }) => {
-        if (!locals.has(name)) names.add(name);
-      });
-    } else if (exp.ast === null && !locals.has(exp.content)) names.add(exp.content);
-  }
-  function visit(node: TemplateChildNode, locals: Set<string>) {
-    if (node.type === NodeTypes.INTERPOLATION) collect(node.content, locals);
-    if (node.type !== NodeTypes.ELEMENT) return;
-    const loop = node.props.find(p => p.type === NodeTypes.DIRECTIVE && p.name === "for");
-    if (loop?.type === NodeTypes.DIRECTIVE && loop.forParseResult) {
-      const { source, value, key, index } = loop.forParseResult;
-      collect(source, locals);
-      locals = new Set(locals);
-      if (value?.type === NodeTypes.SIMPLE_EXPRESSION)
-        for (const name of forValueLocals(parseForValueAlias(value.content))) locals.add(name);
-      for (const alias of [key, index])
-        if (alias?.type === NodeTypes.SIMPLE_EXPRESSION) locals.add(parseForIdentifier(alias.content));
-    }
-    if (node.tagType === ElementTypes.COMPONENT) {
-      const tag = camelize(node.tag.split(".")[0]);
-      for (const name of [tag, capitalize(tag)]) {
-        if (locals.has(name)) break;
-        names.add(name);
-      }
-    }
-    for (const prop of node.props) {
-      if (prop.type !== NodeTypes.DIRECTIVE || prop === loop) continue;
-      collect(prop.arg, locals);
-      if (prop.name === "on" && prop.exp?.type === NodeTypes.SIMPLE_EXPRESSION &&
-          parseHandler(prop.exp.content).kind === "inline") {
-        collect(prop.exp, new Set([...locals, "$event"]));
-      } else collect(prop.exp, locals);
-      if (prop.name === "model" && prop.exp?.type === NodeTypes.SIMPLE_EXPRESSION &&
-          prop.exp.ast === null && !locals.has(prop.exp.content)) models.add(prop.exp.content);
-    }
-    for (const child of node.children) visit(child, locals);
-  }
-  const locals = new Set<string>();
-  for (const child of template?.ast?.children ?? []) visit(child, locals);
-  const uses = [...names].map(name => `{{ ${name} }}`).join("") +
-    [...models].map(name => `<input v-model="${name}"/>`).join("");
-  return {
-    ...descriptor,
-    template: parseSFC(`<template>${uses}</template>`, descriptor.filename).template,
-  };
-}
-
-export function compileSetup(descriptor: SFCDescriptor, id: string) {
+export function compileSetup(descriptor: SFCDescriptor, id: string, analysis = analyzeTemplate(descriptor.template?.ast)) {
   if (descriptor.script)
     throw new DecaCompileError(
       "Plain <script> is unsupported. Use <script setup>.",
     );
-  let bindingName = "__deca_component__";
-  if (!descriptor.scriptSetup)
+  if (!descriptor.scriptSetup) {
+    const bindingName = "__deca_component__";
     return {
       content: `const ${bindingName} = { setup() { return {} } };`,
       bindingName,
       identifiers: new Set([bindingName]),
       bindings: {} as BindingMetadata,
     };
+  }
   try {
-    const setup = descriptor.scriptSetup!;
+    const setup = descriptor.scriptSetup;
     if ("lang" in setup.attrs && typeof setup.attrs.lang !== "string")
       throw new DecaCompileError("Missing <script setup> language.");
     if (setup.lang !== undefined && setup.lang !== "js" && setup.lang !== "ts")
       throw new DecaCompileError(
         `Unsupported <script setup> language: ${setup.lang}`,
       );
-    const reserved = new Set<string>();
-    const authored = ts.createSourceFile("setup.ts", setup.content, ts.ScriptTarget.Latest);
-    function reserve(node: ts.Node) {
-      if (ts.isIdentifier(node)) reserved.add(node.text);
-      ts.forEachChild(node, reserve);
-    }
-    reserve(authored);
-    if (reserved.has("defineEmits")) {
-      withSetupProgram(setup.content, (_, program, ast) => {
-        const checker = program.getTypeChecker();
-        function inspect(node: ts.Node) {
-          if (ts.isCallExpression(node)) {
-            let callee = node.expression as ts.Expression;
-            while (
-              ts.isParenthesizedExpression(callee) ||
-              ts.isNonNullExpression(callee) ||
-              ts.isAsExpression(callee) ||
-              ts.isSatisfiesExpression(callee) ||
-              ts.isTypeAssertionExpression(callee) ||
-              ts.isExpressionWithTypeArguments(callee)
-            )
-              callee = callee.expression;
-            if (
-              ts.isIdentifier(callee) &&
-              callee.text === "defineEmits" &&
-              !checker.getSymbolAtLocation(callee)
-            )
-              throw new DecaCompileError("defineEmits is unsupported.");
-          }
-          ts.forEachChild(node, inspect);
-        }
-        inspect(ast);
-      });
-    }
-    while (reserved.has(bindingName)) bindingName += "_";
-    // Use a distinct module specifier to identify Vue's import even when the
-    // first authored statement also imports from decagrammaton/runtime.
-    let helperModule = "decagrammaton:generated";
-    while (
-      authored.statements.some(
-        (stmt) =>
-          ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) &&
-          stmt.moduleSpecifier.text === helperModule,
-      )
-    )
-      helperModule += "_";
-    const options = {
+    const isTS = setup.lang === "ts";
+    const marker = uniqueMarker(setup.content, "__deca_component__");
+    const helperModule = uniqueMarker(setup.content, "decagrammaton:generated");
+    const compiled = compileScript(setupDescriptor(descriptor, analysis), {
       id,
-      fs: ts.sys,
-      genDefaultAs: bindingName,
+      fs: isTS ? typescript().sys : undefined,
+      sourceMap: false,
+      genDefaultAs: marker,
       templateOptions: { compilerOptions: { runtimeModuleName: helperModule } },
-    };
-    const lower = (input: SFCDescriptor) =>
-      compileScript(setup.lang === "ts" ? setupDescriptor(input) : input, options);
-    const compiled = lower(descriptor);
-    const original = ts.createSourceFile(
-      "compiled.ts",
-      compiled.content,
-      ts.ScriptTarget.Latest,
-      true,
-    );
-    const first = original.statements[0];
-    const privateNames = new Map<string, string>();
-    if (
-      ts.isImportDeclaration(first) &&
-      ts.isStringLiteral(first.moduleSpecifier) &&
-      first.moduleSpecifier.text === helperModule
-    ) {
-      const named = first.importClause!.namedBindings!;
-      if (!ts.isNamedImports(named))
-        throw new DecaCompileError("Unexpected helper import.");
-      for (const spec of named.elements) {
-        const helper = spec.propertyName!.text;
-        if (helper !== "defineComponent" && helper !== "mergeDefaults")
-          throw new DecaCompileError(
-            "Unsupported Vue runtime helper " + helper,
-          );
-        const local = spec.name.text;
-        if (Object.hasOwn(compiled.bindings ?? {}, local)) {
-          let alias = local + "_";
-          while (reserved.has(alias) || descriptor.source.includes(alias))
-            alias += "_";
-          privateNames.set(local, alias);
-        }
-      }
-    }
-    let lowered = compiled.content;
-    if (privateNames.size) {
-      const edits: Edit[] = [
-        {
-          start: setup.loc.start.offset,
-          end: setup.loc.end.offset,
-          text: protectBindings(setup.content, privateNames),
-        },
-      ];
-      const used = [...privateNames].filter(
-        ([name]) => compiled.imports?.[name]?.isUsedInTemplate,
-      );
-      if (descriptor.template && used.length) {
-        const end = descriptor.template.loc.end.offset;
-        edits.push({
-          start: end,
-          end,
-          text: "{{ [" + used.map(([, alias]) => alias).join(", ") + "] }}",
-        });
-      }
-      const protectedDescriptor = parseSFC(
-        applyEdits(descriptor.source, edits),
-        descriptor.filename,
-      );
-      lowered = lower(protectedDescriptor).content;
-    }
-    let content = setup.lang === "ts" ? transpileScript(lowered) : lowered;
-    if (setup.lang !== "ts") parse(content, { ecmaVersion: "latest", sourceType: "module" });
-    if (privateNames.size) {
-      // Rename the now-unambiguous generated imports by symbol, then restore
-      // the authored names (including the setup result's shorthand keys).
-      const helperNames = new Map(
-        [...privateNames].map(([name, temp]) => {
-          let alias = temp + "_";
-          while (reserved.has(alias)) alias += "_";
-          return [name, alias];
-        }),
-      );
-      content = protectBindings(content, helperNames);
-    }
-    const ast = ts.createSourceFile(
-      "setup.js",
-      content,
-      ts.ScriptTarget.Latest,
-      true,
-    );
-    const restore = new Map(
-      [...privateNames].map(([name, temp]) => [temp, name]),
-    );
+    });
+    const { lowered, bindingName } = lowerHelpers(compiled, marker, helperModule);
+    const content = isTS ? transpileScript(lowered) : lowered;
     const identifiers = new Set<string>();
-    const edits: Edit[] = [];
-    function collect(node: ts.Node) {
-      if (ts.isIdentifier(node)) {
-        const name = restore.get(node.text);
-        identifiers.add(name ?? node.text);
-        if (name)
-          edits.push({ start: node.getStart(ast), end: node.end, text: name });
-      } else if (
-        ts.isImportDeclaration(node) &&
-        ts.isStringLiteral(node.moduleSpecifier)
-      ) {
-        const spec = node.moduleSpecifier;
-        if (spec.text === "vue")
-          throw new DecaCompileError(
-            "Import reactive APIs from decagrammaton.",
-          );
-        if (spec.text === helperModule)
-          edits.push({
-            start: spec.getStart(ast),
-            end: spec.end,
-            text: '"decagrammaton/runtime"',
-          });
+    const ast = parse(content, { ecmaVersion: "latest", sourceType: "module" });
+    full(ast, node => {
+      if (node.type === "Identifier") identifiers.add(node.name);
+      if (node.type === "ImportDeclaration") {
+        if (node.source.value === "vue")
+          throw new DecaCompileError("Import reactive APIs from decagrammaton.");
+        for (const specifier of node.specifiers) identifiers.add(specifier.local.name);
       }
-      ts.forEachChild(node, collect);
-    }
-    collect(ast);
+    });
     return {
-      content: applyEdits(content, edits),
+      content,
       bindingName,
       identifiers,
       bindings: compiled.bindings ?? {},
