@@ -308,6 +308,74 @@ test("queued effects skip cleanup for reverted writes even with a synchronous re
   }
 });
 
+test("queued effects coalesce reverted signals alongside properties and shared computeds", async () => {
+  for (const signalFirst of [true, false]) {
+    const source = signal(0);
+    const state = reactive({ n: 1 });
+    const factor = signal(2);
+    const shared = computed(() => (source.value + 1) * factor.value);
+    const scope = createScope();
+    const events: string[] = [];
+    scope.run(() => {
+      for (const flush of ["pre", "post"] as const) {
+        watchEffect(() => {
+          if (signalFirst) source.value;
+          state.n;
+          shared.value;
+          if (!signalFirst) source.value;
+          events.push(flush);
+          return () => { events.push("clean " + flush); };
+        }, { flush });
+      }
+      watchEffect(() => { shared.value; }, { flush: "sync" });
+    });
+    source.value = 1;
+    source.value = 0;
+    await nextTick();
+    expect(events).toEqual(["pre", "post"]);
+    for (const change of [() => state.n++, () => factor.value++, () => source.value++]) {
+      events.length = 0;
+      change();
+      await nextTick();
+      expect(events).toEqual(["clean pre", "pre", "clean post", "post"]);
+    }
+    scope.dispose();
+  }
+});
+
+test("validating a pending computed cannot hide a write to an earlier dependency", async () => {
+  const source = signal(0);
+  const gate = signal(false);
+  const derived = computed(() => {
+    if (gate.value) source.value = 2;
+    return 0;
+  });
+  const seen: number[][] = [];
+  const stop = watchEffect(() => { seen.push([source.value, derived.value]); });
+  const sync = watchEffect(() => { source.value; }, { flush: "sync" });
+  source.value = 1;
+  source.value = 0;
+  gate.value = true;
+  await nextTick();
+  sync();
+  stop();
+  expect(seen).toEqual([[0, 0], [2, 0]]);
+});
+
+test("sync cleanup restoring the last delivered value cancels the pending callback", () => {
+  const source = signal(0);
+  const seen: number[][] = [];
+  const stop = watch(source, (n, old, register) => {
+    seen.push([n, old]);
+    if (n === 1) register(() => { source.value = 1; });
+  }, { flush: "sync" });
+  source.value = 1;
+  source.value = 2;
+  source.value = 3;
+  stop();
+  expect(seen).toEqual([[1, 0], [3, 1]]);
+});
+
 test("sync watch only commits values delivered after cleanup", () => {
   for (const action of ["write", "throw"]) {
     const source = signal(0);

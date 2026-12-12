@@ -197,8 +197,11 @@ export function watch(
   const getter = () =>
     multi ? source.map((entry) => read(entry, options.deep)) : read(source, options.deep);
   let initial = true;
+  let delivery = 0;
   let previous: unknown = multi ? [] : undefined;
   function deliver(value: unknown) {
+    // Even an equal result supersedes a delivery paused in cleanup.
+    const run = ++delivery;
     const old = previous;
     const first = initial;
     initial = false;
@@ -214,7 +217,7 @@ export function watch(
           : Object.is(value, old);
       if (same) return;
     }
-    if (!clear()) return;
+    if (!clear() || run !== delivery) return;
     previous = value;
     invoke((onCleanup) => callback(value, old, onCleanup));
   }

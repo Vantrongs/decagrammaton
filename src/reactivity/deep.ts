@@ -14,7 +14,7 @@ import {
 } from "./core.ts";
 
 type Atomic = ((...args: unknown[]) => unknown) | Date | RegExp | ArrayBufferView | ArrayBufferLike
-  | Promise<unknown> | Error;
+  | Promise<unknown>;
 type Collection = Map<unknown, unknown> | Set<unknown> | WeakMap<object, unknown> | WeakSet<object>;
 type Member<T> = T extends ReadonlySignal<infer U> ? U : DeepSignal<T>;
 export type DeepSignal<T> = T extends Atomic
@@ -195,16 +195,43 @@ const setOperations = [
   "union", "intersection", "difference", "symmetricDifference", "isSubsetOf", "isSupersetOf", "isDisjointFrom",
 ];
 
+function findAlias(key: object, has: (key: object) => boolean) {
+  const source = toRawDeepSignal(key);
+  if (source !== key && has(source)) return source;
+  for (const cache of views) {
+    const view = cache.get(source);
+    if (view && view !== key && has(view)) return view;
+  }
+}
+
+// Native Set operations may probe has() or iterate keys(), depending on size.
+function setOperand(other: object, resolve: (key: object) => object) {
+  return {
+    get size() { return Reflect.get(other, "size"); },
+    get has() {
+      // Reading size already tracks the operand. Avoid a dependency per probe.
+      const target = other instanceof Map || other instanceof Set ? toRawDeepSignal(other) : other;
+      const has = Reflect.get(target, "has");
+      if (typeof has !== "function") return has;
+      const contains = (key: object) => !!Reflect.apply(has, target, [key]);
+      return (key: object) => contains(key) || (object(key) && !!findAlias(key, contains));
+    },
+    get keys() {
+      const keys = Reflect.get(other, "keys");
+      if (typeof keys !== "function") return keys;
+      return function* () {
+        const iterator = Reflect.apply(keys, other, []) as Iterator<object>;
+        for (const key of { [Symbol.iterator]: () => iterator }) yield resolve(key);
+      };
+    },
+  };
+}
+
 function collectionMethods(target: Collection, wrap: Wrap, locked: boolean) {
+  const has = (key: object) => target.has(key);
   function resolve(key: object) {
     if (!object(key) || target.has(key)) return key;
-    const source = toRawDeepSignal(key);
-    if (source !== key && target.has(source)) return source;
-    for (const cache of views) {
-      const view = cache.get(source);
-      if (view && target.has(view)) return view;
-    }
-    return unwrapMutable(key);
+    return findAlias(key, has) ?? unwrapMutable(key);
   }
   const set = target instanceof Set;
   const map = target as Map<unknown, unknown>;
@@ -286,11 +313,9 @@ function collectionMethods(target: Collection, wrap: Wrap, locked: boolean) {
   if (set) {
     for (const method of setOperations) {
       if (!(method in Set.prototype)) continue;
-      Reflect.set(methods, method, (other: unknown) => {
+      Reflect.set(methods, method, (other: object) => {
         track(target, iteration, "iterate");
-        const operand = other instanceof Set || other instanceof Map ? toRawDeepSignal(other) : other;
-        if (operand !== other && object(operand)) track(operand, iteration, "iterate");
-        const result = Reflect.apply(Reflect.get(Set.prototype, method), target, [operand]);
+        const result = Reflect.apply(Reflect.get(Set.prototype, method), target, [setOperand(other, resolve)]);
         if (!(result instanceof Set)) return result;
         const wrapped = new Set();
         for (const key of result) wrapped.add(wrap(key, true));
@@ -414,8 +439,16 @@ function observe(source: object, locked: boolean, deep: boolean): object {
       const fixed = !(desc.configurable ?? old?.configurable) && !(desc.writable ?? old?.writable);
       const definition = "value" in desc && !fixed ? { ...desc, value: unwrapMutable(desc.value) } : desc;
       if (!Reflect.defineProperty(target, key, definition)) return false;
-      if (!old || !("value" in definition) || !Object.is(old.value, definition.value))
-        trigger(target, old ? "set" : "add", key, definition.value);
+      const next = Object.getOwnPropertyDescriptor(target, key)!;
+      if (!old || old.enumerable !== next.enumerable) {
+        trigger(target, "add", key, next.value);
+      } else if (
+        ("value" in old) !== ("value" in next) ||
+        !Object.is(old.value, next.value) || old.get !== next.get || old.set !== next.set ||
+        (deep && object(next.value) && (old.configurable || old.writable) && !next.configurable && !next.writable)
+      ) {
+        trigger(target, "set", key, next.value);
+      }
       return true;
     },
     preventExtensions: facade ? () => false : undefined,

@@ -200,6 +200,7 @@ export function subscriber() {
 
 export class Dependency implements ReactiveNode {
   flags: Flags = F.Mutable;
+  version = 0;
   subs?: Link;
   subsTail?: Link;
   release?: () => void;
@@ -210,6 +211,7 @@ export class Dependency implements ReactiveNode {
   }
 
   trigger() {
+    this.version++;
     if (!this.subs) return;
     graph.propagate(this.subs, !!active);
     // Signals defer the equality check until their pending value is read.
@@ -299,6 +301,7 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
   private readonly setter?: (next: T) => void;
   currentValue: T | undefined;
   private failure?: { error: unknown };
+  private initialized = false;
   private evaluating = false;
   private epoch = -1;
 
@@ -309,7 +312,7 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
 
   disconnect() {
     // A queued reader may stop before validating a pending change.
-    this.epoch = this.flags & (F.Pending | F.Dirty) ? -1 : epoch;
+    if (this.flags & (F.Pending | F.Dirty)) this.epoch = -1;
     this.flags = F.Mutable | F.Dirty;
     this.depsTail = undefined;
     purge(this);
@@ -318,12 +321,14 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
   update(): boolean {
     // Let checkDirty finish the entire chain. Rethrow only after linking the
     // reader so a later valid input can invalidate every failed computation.
+    const startEpoch = epoch;
     this.evaluating = true;
     try {
       const next = this.subs ? collect(this, F.Mutable, this.getter) : untracked(this.getter);
       const changed = !!this.failure || !Object.is(next, this.currentValue);
       this.failure = undefined;
       this.currentValue = next;
+      this.initialized = true;
       return changed;
     } catch (error) {
       this.failure = { error };
@@ -331,20 +336,27 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
     } finally {
       this.evaluating = false;
       if (!this.subs && this.deps) this.disconnect();
-      this.epoch = epoch;
+      this.epoch = startEpoch;
     }
   }
 
-  get(): T {
-    if (this.evaluating) {
-      if (this.epoch < 0 || this.failure) throw new Error("Computed value accessed before initialization.");
-      return this.currentValue!;
-    }
-    const reader = subscriber();
-    if (reader) graph.link(this, reader, cycle);
-    if (this.subs ? dirty(this) : this.epoch !== epoch) {
+  snapshot(refresh: boolean) {
+    if (refresh && !this.evaluating && (this.subs ? dirty(this) : this.epoch !== epoch)) {
       if (this.update() && this.subs) graph.shallowPropagate(this.subs);
     }
+    // Each failure must differ from the last successful value, even on recovery.
+    return this.failure ?? this.currentValue;
+  }
+
+  get(): T {
+    const reader = subscriber();
+    if (this.evaluating) {
+      if (!this.initialized) throw new Error("Computed value accessed before initialization.");
+      if (reader && reader !== this) graph.link(this, reader, cycle);
+      return this.currentValue!;
+    }
+    if (reader) graph.link(this, reader, cycle);
+    this.snapshot(true);
     if (this.failure) throw this.failure.error;
     return this.currentValue!;
   }
@@ -378,11 +390,23 @@ interface EffectOptions {
 }
 
 // Synchronous reads can commit intermediate writes before a watchEffect runs.
-// Only direct signals can be compared without evaluating user getters.
 type ValueLink = Link & { observed?: unknown };
+function snapshot(dep: ReactiveNode, refresh: boolean) {
+  if (dep instanceof SignalNode) return refresh ? dep.peek() : dep.currentValue;
+  if (dep instanceof ComputedNode) return dep.snapshot(refresh);
+  return (dep as Dependency).version;
+}
+
 function reverted(link: ValueLink) {
+  const startEpoch = epoch;
   for (let edge: ValueLink | undefined = link; edge; edge = edge.nextDep) {
-    if (!(edge.dep instanceof SignalNode) || !Object.is(edge.dep.peek(), edge.observed)) return false;
+    if (!Object.is(snapshot(edge.dep, true), edge.observed)) return false;
+  }
+  // A getter may have invalidated an earlier dependency during validation.
+  if (startEpoch !== epoch) {
+    for (let edge: ValueLink | undefined = link; edge; edge = edge.nextDep) {
+      if (edge.dep.flags & (F.Pending | F.Dirty) || !Object.is(snapshot(edge.dep, false), edge.observed)) return false;
+    }
   }
   return true;
 }
@@ -437,8 +461,8 @@ export class EffectNode<T = unknown> implements ReactiveNode {
       if (this.after && this.flags) untracked(() => this.after!(value));
     } finally {
       if (queuedEffect) {
-        for (let edge: ValueLink | undefined = this.deps; edge && edge.dep instanceof SignalNode; edge = edge.nextDep)
-          edge.observed = edge.dep.currentValue;
+        for (let edge: ValueLink | undefined = this.deps; edge; edge = edge.nextDep)
+          edge.observed = snapshot(edge.dep, false);
       }
       currentScope = previous;
       if (!--this.running && this.resumePending) this.resume();

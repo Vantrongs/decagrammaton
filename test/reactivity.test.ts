@@ -1,4 +1,4 @@
-import { test, expect, describe } from "bun:test";
+import { test, expect, expectTypeOf, describe } from "bun:test";
 import { mountTemplate } from "./support.ts";
 import * as reactivity from "../src/reactivity.ts";
 import { signal, computed, createScope, runWithScope } from "../src/reactivity.ts";
@@ -465,6 +465,73 @@ test("reentrant first computed reads throw without self-links and recover on cha
   }
 });
 
+test("an independent reader joining during recomputation stays subscribed", () => {
+  const source = signal(0);
+  const gate = signal(false);
+  const derived = computed(() => {
+    const n = source.value;
+    if (n === 1) gate.value = true;
+    return n;
+  });
+  const seen: number[] = [];
+  const stop = renderEffect(() => derived.value);
+  const gated = renderEffect(() => { if (gate.value) seen.push(derived.value); });
+  source.value = 1;
+  source.value = 2;
+  gated();
+  stop();
+  expect(seen).toEqual([0, 2]);
+});
+
+test("disposal during first evaluation cannot expose an uninitialized computed", () => {
+  for (const peek of [false, true]) {
+    const scope = createScope();
+    const source = signal(1);
+    const derived = computed(() => {
+      const n = source.value;
+      scope.dispose();
+      return n;
+    });
+    scope.run(() => {
+      reactivity.onDispose(() => {
+        expect(() => peek ? derived.peek() : derived.value).toThrow("Computed value accessed before initialization.");
+      });
+      renderEffect(() => derived.value);
+    });
+    expect(derived.deps).toBeUndefined();
+    expect(derived.subs).toBeUndefined();
+    expect(Reflect.get(source, "subs")).toBeUndefined();
+  }
+});
+
+test("a write during disposal invalidates the detached computed result", () => {
+  const scope = createScope();
+  const source = signal(1);
+  const derived = computed(() => {
+    const n = source.value;
+    scope.dispose();
+    return n;
+  });
+  scope.run(() => {
+    reactivity.onDispose(() => { source.value = 2; });
+    renderEffect(() => derived.value);
+  });
+  expect(derived.value).toBe(2);
+  expect(derived.peek()).toBe(2);
+  expect(derived.deps).toBeUndefined();
+  expect(derived.subs).toBeUndefined();
+  expect(Reflect.get(source, "subs")).toBeUndefined();
+});
+
+test("records with name and message retain deep unwrapping and readonly types", () => {
+  const record = reactivity.deepSignal({ name: "a", message: "b", count: signal(1) });
+  const view = reactivity.readonlyDeepSignal({ name: "a", message: "b" });
+  expectTypeOf(record.count).toEqualTypeOf<number>();
+  expectTypeOf(view).toEqualTypeOf<{ readonly name: string; readonly message: string }>();
+  expect(record.count).toBe(1);
+  expect(Reflect.set(view, "name", "c")).toBe(false);
+});
+
 test("deep and readonly observation leave native and private slots intact", () => {
   class Counter extends Map {
     #count = 1;
@@ -520,6 +587,30 @@ test("fixed definitions preserve proxy identity and reject invalid redefinitions
     expect(seen).toEqual([[], ["child"]]);
     stop();
   }
+});
+
+test("enumerability changes invalidate mutable and readonly key iteration", () => {
+  const state = reactivity.reactive({ x: 1 });
+  const view = reactivity.readonly(state);
+  const keys: string[][] = [];
+  const stop = renderEffect(() => keys.push(Object.keys(state), Object.keys(view)));
+  Object.defineProperty(state, "x", { enumerable: false });
+  Object.defineProperty(state, "x", { enumerable: true, value: 1 });
+  stop();
+  expect(keys).toEqual([["x"], ["x"], [], [], ["x"], ["x"]]);
+});
+
+test("descriptor changes publish accessor replacements and fixed signal identities once", () => {
+  const inner = signal(1);
+  const state = reactivity.reactive({ get x() { return 2; }, inner });
+  const seen: unknown[][] = [];
+  const stop = renderEffect(() => seen.push([state.x, state.inner]));
+  Object.defineProperty(state, "x", { value: undefined });
+  Object.defineProperty(state, "inner", { value: inner, writable: false, configurable: false });
+  expect(Reflect.defineProperty(state, "inner", { value: 2 })).toBe(false);
+  inner.value = 3;
+  stop();
+  expect(seen).toEqual([[2, 1], [undefined, 1], [undefined, inner]]);
 });
 
 test("readonly descriptors protect signals without evaluating or subscribing to them", () => {
@@ -618,6 +709,53 @@ test("set operations use native semantics and react to iteration changes", () =>
     expect(Reflect.get(set, name)(other)).toEqual(expected());
     stop();
   }
+});
+
+test("set algebra uses the same keys as has across raw, mutable and readonly operands", () => {
+  if (!("union" in Set.prototype)) return;
+  const key = { n: 1 };
+  const aliases = [key, reactivity.reactive(key), reactivity.readonly(key)];
+  for (const a of aliases) {
+    const left = reactivity.reactive(new Set([a]));
+    for (const b of aliases) {
+      const set = new Set([b]);
+      const setLike = { size: 1, has: set.has.bind(set), keys: set.keys.bind(set) };
+      for (const right of [setLike, reactivity.reactive(set), reactivity.reactive(new Map([[b, 1]]))]) {
+        expect(left.has(b)).toBe(true);
+        for (const name of ["union", "intersection"]) {
+          const result = Reflect.get(left, name)(right);
+          expect(result.size).toBe(1);
+          expect([...result][0]).toBe([...left][0]);
+        }
+        for (const name of ["difference", "symmetricDifference"])
+          expect(Reflect.get(left, name)(right).size).toBe(0);
+        expect(Reflect.get(left, "isSubsetOf")(right)).toBe(true);
+        expect(Reflect.get(left, "isSupersetOf")(right)).toBe(true);
+        expect(Reflect.get(left, "isDisjointFrom")(right)).toBe(false);
+      }
+    }
+  }
+});
+
+test("set algebra keeps readonly members and observes additions and deletions on both sides", () => {
+  if (!("union" in Set.prototype)) return;
+  const key = { n: 1 };
+  const locked = reactivity.readonly(key);
+  const left = reactivity.reactive(new Set([reactivity.reactive(key), { n: 2 }]));
+  const right = reactivity.reactive(new Map<typeof key, number>());
+  const sizes: number[] = [];
+  const stop = renderEffect(() => sizes.push(Reflect.get(left, "intersection")(right).size));
+  right.set(locked, 1);
+  left.delete(key);
+  for (const name of ["union", "symmetricDifference"]) {
+    expect([...Reflect.get(left, name)(right)].at(-1)).toBe(locked);
+    expect([...Reflect.get(left, name)(reactivity.readonlyDeepSignal(new Set([key])))].at(-1)).toBe(locked);
+  }
+  left.add(locked);
+  expect([...Reflect.get(left, "intersection")(right)][0]).toBe(locked);
+  right.delete(key);
+  stop();
+  expect(sizes).toEqual([0, 1, 0, 1, 0]);
 });
 
 test("set operations match wrapped object keys and track both operands", () => {
