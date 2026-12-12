@@ -182,6 +182,13 @@ const VISITORS = {
   },
   ArrowFunctionExpression: walkFunction,
   FunctionExpression: walkFunction,
+  FunctionDeclaration(
+    node: Parameters<NonNullable<typeof walk.base.FunctionDeclaration>>[0],
+    state: PrefixState,
+    callback: walk.WalkerCallback<PrefixState>,
+  ) {
+    walk.base.FunctionDeclaration!(node, { ...state, async: node.async }, callback);
+  },
   Property: walkProperty,
   AssignmentExpression: walkAssignment,
 } as unknown as walk.RecursiveVisitors<PrefixState>;

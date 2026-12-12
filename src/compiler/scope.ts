@@ -10,5 +10,6 @@ export function freeReferences(node: Program | ClassExpression) {
   };
   return analyze(ast as Parameters<typeof analyze>[0], {
     sourceType: "module", ecmaVersion: 2024, ignoreEval: true,
+    childVisitorKeys: { ImportExpression: ["source", "options"] },
   }).globalScope!.through;
 }
