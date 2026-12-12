@@ -79,3 +79,11 @@ test("CSS comments cannot split a declaration or swallow the next property", () 
   expect(style.color).toBe("red");
   expect(style.backgroundColor).toBe("blue");
 });
+
+test("malformed dynamic property names are rejected before value coercion", () => {
+  const invalid = { toString() { throw new Error("coerced"); } };
+  const styles = { "bad:key": invalid, "cölör": invalid, "color2": invalid, FontSize: invalid, unknown: invalid };
+  const { app, scope } = mountTemplate('<p :style="styles"/>', { styles });
+  expect(app.querySelector("p")!.style.color).toBe("");
+  scope.dispose();
+});

@@ -1,5 +1,4 @@
 import type { SafeDocument, SafeElement, SafeStyleSheet } from "ark-of-atrahasis";
-import { canonicalizeStyleProperty } from "ark-of-atrahasis/validators";
 import { onDispose } from "../reactivity.ts";
 
 const sheets = new WeakMap<SafeDocument, Map<object, { sheet: SafeStyleSheet; count: number }>>();
@@ -68,8 +67,11 @@ export function setStyle(el: SafeElement, ...styles: unknown[]) {
   for (const key of prev) el.style.remove(key);
   prev.clear();
   function add(key: string, value: unknown) {
-    const name = canonicalizeStyleProperty(key);
-    if (name && value != null && value !== "" && el.style.set(name, String(value))) prev.add(name);
+    if (value == null || value === "" || !/^[a-z][a-zA-Z-]*$/.test(key)) return;
+    // Only objects can run user code during coercion. Ask the host about the key first.
+    if ((typeof value === "object" || typeof value === "function") && el.style.get(key) === undefined) return;
+    if (el.style.set(key, String(value)))
+      prev.add(key.replace(/[A-Z]/g, c => "-" + c.toLowerCase()));
   }
   function collect(value: unknown) {
     if (typeof value === "string") declarations(value, add);
