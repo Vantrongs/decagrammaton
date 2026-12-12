@@ -436,3 +436,43 @@ test("queued effects deliver failures and recovery to the same value", async () 
     expect(seen).toEqual([1, 1]);
   }
 });
+
+test("disposing a queued effect during validation does not throw or drop surviving subscribers", async () => {
+  for (const flush of ["pre", "post"] as const) {
+    const gate = signal(false);
+    const late = signal(0);
+    const scope = createScope();
+    const early = computed(() => {
+      if (gate.value) scope.dispose();
+      return 0;
+    });
+    const survivor: number[] = [];
+    const stopSurvivor = watchEffect(() => { survivor.push(late.value); }, { flush });
+    scope.run(() => {
+      watchEffect(() => {
+        void early.value;
+        void late.value;
+      }, { flush });
+    });
+    gate.value = true;
+    late.value = 1;
+    await nextTick();
+    late.value = 2;
+    await nextTick();
+    stopSurvivor();
+    expect(survivor).toEqual([0, 1, 2]);
+  }
+});
+
+test("direct watch observes successful setter-only writes", () => {
+  let hidden = 0;
+  const state = reactive({
+    set input(n: number) { hidden = n; },
+    get output() { return hidden; },
+  });
+  const seen: number[] = [];
+  const stop = watch(state, () => { seen.push(state.output); }, { flush: "sync" });
+  state.input = 2;
+  stop();
+  expect(seen).toEqual([2]);
+});

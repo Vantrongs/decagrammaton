@@ -769,3 +769,44 @@ test("set operations match wrapped object keys and track both operands", () => {
   expect(sizes).toEqual([1, 0]);
   stop();
 });
+
+test("reader joining a standalone computed during evaluation receives subsequent updates", () => {
+  for (const mode of ["peek", "value"] as const) {
+    const source = reactivity.signal(0);
+    const gate = reactivity.signal(false);
+    const derived = reactivity.computed(() => {
+      const value = source.value;
+      if (value === 1) gate.value = true;
+      return value;
+    });
+    expect(mode === "peek" ? derived.peek() : derived.value).toBe(0);
+    const seen: number[] = [];
+    const stop = renderEffect(() => {
+      if (gate.value) seen.push(derived.value);
+    });
+    source.value = 1;
+    expect(mode === "peek" ? derived.peek() : derived.value).toBe(1);
+    source.value = 2;
+    expect(seen).toEqual([0, 2]);
+    stop();
+    expect((source as unknown as { subs?: unknown; subsTail?: unknown }).subs).toBeUndefined();
+    expect((source as unknown as { subs?: unknown; subsTail?: unknown }).subsTail).toBeUndefined();
+  }
+});
+
+test("readonly weak collections omit mutators in TypeScript", () => {
+  const wm = reactivity.readonlyDeepSignal(new WeakMap<object, { n: number }>());
+  const ws = reactivity.readonlyDeepSignal(new WeakSet<object>());
+  const sm = reactivity.readonlyShallowDeepSignal(new Map<string, { n: number }>());
+  const ss = reactivity.readonlyShallowDeepSignal(new Set<{ n: number }>());
+  // @ts-expect-error readonly WeakMap cannot mutate
+  void wm.set;
+  // @ts-expect-error readonly WeakSet cannot mutate
+  void ws.add;
+  // @ts-expect-error shallowReadonly Map cannot mutate
+  void sm.set;
+  // @ts-expect-error shallowReadonly Set cannot mutate
+  void ss.add;
+  expect(typeof wm.get).toBe("function");
+  expect(typeof ws.has).toBe("function");
+});

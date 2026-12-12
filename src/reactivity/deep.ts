@@ -31,6 +31,9 @@ export type DeepSignal<T> = T extends Atomic
             ? { [K in keyof T]: Member<T[K]> }
             : T;
 
+type ReadonlyWeakMap<K extends WeakKey, V> = Pick<WeakMap<K, V>, "get" | "has">;
+type ReadonlyWeakSet<V extends WeakKey> = Pick<WeakSet<V>, "has">;
+
 type ReadonlyMember<T> = T extends ReadonlySignal<infer U> ? ReadonlyValue<U> : ReadonlyDeepSignal<T>;
 export type ReadonlyDeepSignal<T> = T extends Atomic
   ? T
@@ -39,9 +42,9 @@ export type ReadonlyDeepSignal<T> = T extends Atomic
     : T extends Set<infer V>
       ? ReadonlySet<V extends ReadonlySignal<unknown> ? V : ReadonlyDeepSignal<V>>
       : T extends WeakMap<infer K, infer V>
-        ? WeakMap<K, ReadonlyMember<V>>
+        ? ReadonlyWeakMap<K, ReadonlyMember<V>>
         : T extends WeakSet<infer V>
-          ? WeakSet<V>
+          ? ReadonlyWeakSet<V>
           : T extends object
             ? { readonly [K in keyof T]: ReadonlyMember<T[K]> }
             : T;
@@ -53,11 +56,19 @@ export type ShallowDeepSignal<T> = T extends Atomic | Collection
   : T extends object
     ? { [K in keyof T]: ShallowMember<T[K]> }
     : T;
-export type ReadonlyShallowDeepSignal<T> = T extends Atomic | Collection
+export type ReadonlyShallowDeepSignal<T> = T extends Atomic
   ? T
-  : T extends object
-    ? { readonly [K in keyof T]: ShallowMember<T[K]> }
-    : T;
+  : T extends Map<infer K, infer V>
+    ? ReadonlyMap<K, V>
+    : T extends Set<infer V>
+      ? ReadonlySet<V>
+      : T extends WeakMap<infer K, infer V>
+        ? ReadonlyWeakMap<K, V>
+        : T extends WeakSet<infer V>
+          ? ReadonlyWeakSet<V>
+          : T extends object
+            ? { readonly [K in keyof T]: ShallowMember<T[K]> }
+            : T;
 
 function object(value: unknown): value is object {
   return value !== null && typeof value === "object";
@@ -422,8 +433,9 @@ function observe(source: object, locked: boolean, deep: boolean): object {
       }
       const setter = desc?.set;
       if (!Reflect.set(target, key, next, setter ? receiver : target)) return false;
+      const writeOnly = !!(setter && !desc?.get);
       const actual = setter ? untracked(() => Reflect.get(target, key, receiver)) : next;
-      if (!had || !Object.is(old, actual)) trigger(target, had ? "set" : "add", key, actual);
+      if (!had || writeOnly || !Object.is(old, actual)) trigger(target, had ? "set" : "add", key, actual);
       return true;
     },
     deleteProperty(_, key) {

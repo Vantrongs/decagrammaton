@@ -154,10 +154,13 @@ export function untracked<T>(fn: () => T): T {
 const queue: EffectNode[] = [];
 let cursor = 0;
 let batching = 0;
+let checking: ReactiveNode | undefined;
 const graph = system.createReactiveSystem({
   update(node) {
     // checkDirty can unwind through links removed by a getter disposing its scope.
-    return node instanceof SignalNode ? node.update() : !!node.subs && (node as ComputedNode).update();
+    if (!node.subs) return false;
+    if (checking && (checking instanceof ComputedNode ? !checking.subs : !checking.flags)) return false;
+    return node instanceof SignalNode ? node.update() : (node as ComputedNode).update();
   },
   notify(node) {
     node.flags &= ~F.Watching;
@@ -283,7 +286,13 @@ function collect<T>(node: ReactiveNode, flags: Flags, read: () => T) {
 function dirty(node: ReactiveNode) {
   if (node.flags & F.Dirty) return true;
   if (node.flags & F.Pending) {
-    if (node.deps && graph.checkDirty(node.deps, node)) return true;
+    const previous = checking;
+    checking = node;
+    try {
+      if (node.deps && graph.checkDirty(node.deps, node)) return true;
+    } finally {
+      checking = previous;
+    }
     node.flags &= ~F.Pending;
   }
   return false;
@@ -303,6 +312,7 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
   private failure?: { error: unknown };
   private initialized = false;
   private evaluating = false;
+  private disconnectedDuringEval = false;
   private epoch = -1;
 
   constructor(source: (() => T) | Writable<T>) {
@@ -312,6 +322,7 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
 
   disconnect() {
     // A queued reader may stop before validating a pending change.
+    if (this.evaluating) this.disconnectedDuringEval = true;
     if (this.flags & (F.Pending | F.Dirty)) this.epoch = -1;
     this.flags = F.Mutable | F.Dirty;
     this.depsTail = undefined;
@@ -322,9 +333,11 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
     // Let checkDirty finish the entire chain. Rethrow only after linking the
     // reader so a later valid input can invalidate every failed computation.
     const startEpoch = epoch;
+    const tracked = !!this.subs;
     this.evaluating = true;
+    this.disconnectedDuringEval = false;
     try {
-      const next = this.subs ? collect(this, F.Mutable, this.getter) : untracked(this.getter);
+      const next = tracked ? collect(this, F.Mutable, this.getter) : untracked(this.getter);
       const changed = !!this.failure || !Object.is(next, this.currentValue);
       this.failure = undefined;
       this.currentValue = next;
@@ -336,13 +349,16 @@ export class ComputedNode<T = unknown> implements ReactiveNode {
     } finally {
       this.evaluating = false;
       if (!this.subs && this.deps) this.disconnect();
+      else if (this.subs && (!tracked || this.disconnectedDuringEval)) this.flags = F.Mutable | F.Dirty;
       this.epoch = startEpoch;
     }
   }
 
   snapshot(refresh: boolean) {
     if (refresh && !this.evaluating && (this.subs ? dirty(this) : this.epoch !== epoch)) {
-      if (this.update() && this.subs) graph.shallowPropagate(this.subs);
+      const changed = this.update();
+      const relinked = this.subs && (this.flags & F.Dirty) ? this.update() : false;
+      if ((changed || relinked) && this.subs) graph.shallowPropagate(this.subs);
     }
     // Each failure must differ from the last successful value, even on recovery.
     return this.failure ?? this.currentValue;
